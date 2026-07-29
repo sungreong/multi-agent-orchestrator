@@ -1,0 +1,176 @@
+configs:
+  opensandbox-config:
+    content: |
+      [server]
+      host = "0.0.0.0"
+      port = 8090
+      api_key = "${OPEN_SANDBOX_API_KEY:-change-me-opensandbox}"
+
+      [log]
+      level = "INFO"
+
+      [runtime]
+      type = "docker"
+      execd_image = "${OPEN_SANDBOX_EXECD_IMAGE:-opensandbox/execd:v1.0.18}"
+
+      [egress]
+      image = "${OPEN_SANDBOX_EGRESS_IMAGE:-opensandbox/egress:v1.0.12}"
+
+      [docker]
+      network_mode = "bridge"
+      host_ip = "${OPEN_SANDBOX_DOCKER_HOST_IP:-host.docker.internal}"
+      drop_capabilities = ["AUDIT_WRITE", "MKNOD", "NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_TIME", "SYS_TTY_CONFIG"]
+      no_new_privileges = true
+      pids_limit = 4096
+
+      [ingress]
+      mode = "direct"
+
+services:
+  tool-runtime-image:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.tool-runtime
+    image: ${OPEN_SANDBOX_TOOL_IMAGE:-multi-agent-tool-runtime:py312-stdlib}
+    command: ["python", "--version"]
+
+  opensandbox-server:
+    image: ${OPEN_SANDBOX_SERVER_IMAGE:-opensandbox/server:latest}
+    environment:
+      SANDBOX_CONFIG_PATH: /etc/opensandbox/config.toml
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    configs:
+      - source: opensandbox-config
+        target: /etc/opensandbox/config.toml
+    expose:
+      - "8090"
+    depends_on:
+      tool-runtime-image:
+        condition: service_completed_successfully
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-agent_platform}
+      POSTGRES_USER: ${POSTGRES_USER:-agent_platform}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agent_platform}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agent_platform} -d ${POSTGRES_DB:-agent_platform}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  backend-migrate:
+    build:
+      context: ./backend
+    env_file:
+      - path: .env
+        required: false
+      - path: ./backend/.env
+        required: false
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://agent_platform:agent_platform@postgres:5432/agent_platform}
+    volumes:
+      - ./backend/.env:/app/.env:ro
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend-api:
+    build:
+      context: ./backend
+    env_file:
+      - path: .env
+        required: false
+      - path: ./backend/.env
+        required: false
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://agent_platform:agent_platform@postgres:5432/agent_platform}
+      RUNTIME_BASE_URL: ${RUNTIME_BASE_URL:-http://agent-runtime:8100}
+      TOOL_EXECUTION_BACKEND: ${TOOL_EXECUTION_BACKEND:-opensandbox}
+      TOOL_TEST_EXECUTION_BACKEND: ${TOOL_TEST_EXECUTION_BACKEND:-opensandbox}
+      OPEN_SANDBOX_DOMAIN: ${OPEN_SANDBOX_DOMAIN:-opensandbox-server:8090}
+      OPEN_SANDBOX_PROTOCOL: ${OPEN_SANDBOX_PROTOCOL:-http}
+      OPEN_SANDBOX_API_KEY: ${OPEN_SANDBOX_API_KEY:-change-me-opensandbox}
+      OPEN_SANDBOX_USE_SERVER_PROXY: ${OPEN_SANDBOX_USE_SERVER_PROXY:-true}
+      OPEN_SANDBOX_TOOL_IMAGE: ${OPEN_SANDBOX_TOOL_IMAGE:-multi-agent-tool-runtime:py312-stdlib}
+      OPEN_SANDBOX_CPU: ${OPEN_SANDBOX_CPU:-500m}
+      OPEN_SANDBOX_MEMORY: ${OPEN_SANDBOX_MEMORY:-512Mi}
+      OPEN_SANDBOX_TIMEOUT_PAD_SECONDS: ${OPEN_SANDBOX_TIMEOUT_PAD_SECONDS:-10}
+      OPEN_SANDBOX_NETWORK_POLICY: ${OPEN_SANDBOX_NETWORK_POLICY:-deny_all}
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    volumes:
+      - ./backend:/app
+      - backend_storage:/app/.data
+    ports:
+      - "8000:8000"
+    depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
+      agent-runtime:
+        condition: service_started
+      opensandbox-server:
+        condition: service_started
+
+  agent-runtime:
+    build:
+      context: ./backend
+    env_file:
+      - path: .env
+        required: false
+      - path: ./backend/.env
+        required: false
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://agent_platform:agent_platform@postgres:5432/agent_platform}
+      TOOL_EXECUTION_BACKEND: ${TOOL_EXECUTION_BACKEND:-opensandbox}
+      TOOL_TEST_EXECUTION_BACKEND: ${TOOL_TEST_EXECUTION_BACKEND:-opensandbox}
+      OPEN_SANDBOX_DOMAIN: ${OPEN_SANDBOX_DOMAIN:-opensandbox-server:8090}
+      OPEN_SANDBOX_PROTOCOL: ${OPEN_SANDBOX_PROTOCOL:-http}
+      OPEN_SANDBOX_API_KEY: ${OPEN_SANDBOX_API_KEY:-change-me-opensandbox}
+      OPEN_SANDBOX_USE_SERVER_PROXY: ${OPEN_SANDBOX_USE_SERVER_PROXY:-true}
+      OPEN_SANDBOX_TOOL_IMAGE: ${OPEN_SANDBOX_TOOL_IMAGE:-multi-agent-tool-runtime:py312-stdlib}
+      OPEN_SANDBOX_CPU: ${OPEN_SANDBOX_CPU:-500m}
+      OPEN_SANDBOX_MEMORY: ${OPEN_SANDBOX_MEMORY:-512Mi}
+      OPEN_SANDBOX_TIMEOUT_PAD_SECONDS: ${OPEN_SANDBOX_TIMEOUT_PAD_SECONDS:-10}
+      OPEN_SANDBOX_NETWORK_POLICY: ${OPEN_SANDBOX_NETWORK_POLICY:-deny_all}
+    command: ["uvicorn", "app.runtime_main:app", "--host", "0.0.0.0", "--port", "8100"]
+    volumes:
+      - ./backend:/app
+      - backend_storage:/app/.data
+    expose:
+      - "8100"
+    depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
+      opensandbox-server:
+        condition: service_started
+
+  frontend:
+    build:
+      context: ./frontend
+      target: dev
+    env_file:
+      - path: .env
+        required: false
+      - path: ./frontend/.env
+        required: false
+    command: ["npm", "run", "dev", "--", "--host", "0.0.0.0"]
+    volumes:
+      - ./frontend:/app
+      - frontend_node_modules:/app/node_modules
+    ports:
+      - "${FRONTEND_HOST_PORT:-15173}:5173"
+    depends_on:
+      backend-api:
+        condition: service_started
+
+volumes:
+  postgres_data:
+  backend_storage:
+  frontend_node_modules:

@@ -1,0 +1,75 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-agent_platform}
+      POSTGRES_USER: ${POSTGRES_USER:-agent_platform}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for production}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agent_platform} -d ${POSTGRES_DB:-agent_platform}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  backend-migrate:
+    build:
+      context: ./backend
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      ENVIRONMENT: production
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend-api:
+    build:
+      context: ./backend
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      ENVIRONMENT: production
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    volumes:
+      - backend_storage:/app/.data
+    depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
+      agent-runtime:
+        condition: service_started
+
+  agent-runtime:
+    build:
+      context: ./backend
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      ENVIRONMENT: production
+    command: ["uvicorn", "app.runtime_main:app", "--host", "0.0.0.0", "--port", "8100"]
+    volumes:
+      - backend_storage:/app/.data
+    expose:
+      - "8100"
+    depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
+
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    ports:
+      - "${GATEWAY_HOST_PORT:-8080}:80"
+    depends_on:
+      backend-api:
+        condition: service_started
+
+volumes:
+  postgres_data:
+  backend_storage:

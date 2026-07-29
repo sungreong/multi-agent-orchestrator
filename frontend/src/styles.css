@@ -1,0 +1,422 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  margin: 0;
+  min-width: 320px;
+  background: #f5f7fb;
+  color: #172033;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid #0f172a;
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .button,
+  .input {
+    min-height: 44px;
+  }
+}
+
+.panel {
+  @apply border border-slate-200 bg-white shadow-sm;
+  border-radius: 8px;
+}
+
+.button {
+  @apply inline-flex items-center justify-center gap-2 border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60;
+  border-radius: 6px;
+}
+
+.button-primary {
+  @apply border-slate-900 bg-slate-900 text-white hover:bg-slate-800;
+}
+
+.input {
+  @apply w-full border border-slate-300 bg-white px-3 py-2 text-sm outline-none transition-colors focus:border-slate-900;
+  border-radius: 6px;
+}
+
+.select-input {
+  @apply border border-slate-300 bg-white px-3 text-sm text-slate-800 outline-none transition-colors focus:border-slate-900 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500;
+  border-radius: 6px;
+  max-width: 100%;
+}
+
+.select-input-sm {
+  height: 2rem;
+  min-height: 2rem;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.select-input-md {
+  height: 2.25rem;
+  min-height: 2.25rem;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.search-field {
+  position: relative;
+}
+
+.search-field-icon {
+  pointer-events: none;
+  position: absolute;
+  left: 0.75rem;
+  top: 50%;
+  transform: translateY(-50%);
+  color: #94a3b8;
+}
+
+.search-field-input {
+  padding-left: 2.375rem;
+}
+
+.search-field-input-sm {
+  padding-left: 2.125rem;
+}
+
+.button:focus-visible,
+.input:focus-visible,
+.select-input:focus-visible {
+  outline: 2px solid #0f172a;
+  outline-offset: 2px;
+}
+
+.label {
+  @apply text-xs font-semibold uppercase tracking-normal text-slate-500;
+}
+
+.admin-header-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid #d8e1ef;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.admin-header-stat {
+  min-width: 0;
+  border: 0;
+  border-right: 1px solid #e5ebf4;
+  background: transparent;
+  padding: 0.625rem 0.75rem;
+  text-align: left;
+  transition: background-color 160ms ease, box-shadow 160ms ease;
+}
+
+.admin-header-stat:last-child {
+  border-right: 0;
+}
+
+.admin-header-stat:hover {
+  background: #f8fafc;
+}
+
+.admin-header-stat[data-active="true"] {
+  background: #f8fafc;
+  box-shadow: inset 0 -2px 0 #0f172a;
+}
+
+.admin-header-stat[data-state="attention"] .admin-header-stat__value {
+  color: #b45309;
+}
+
+.admin-header-stat__label,
+.admin-header-stat__detail {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.admin-header-stat__label {
+  color: #53627a;
+  font-size: 0.6875rem;
+  font-weight: 700;
+  line-height: 1rem;
+}
+
+.admin-header-stat__value {
+  display: block;
+  margin-top: 0.125rem;
+  color: #0f172a;
+  font-size: 1.125rem;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35rem;
+}
+
+.admin-header-stat__detail {
+  margin-top: 0.125rem;
+  color: #64748b;
+  font-size: 0.75rem;
+  line-height: 1rem;
+}
+
+@media (max-width: 640px) {
+  .admin-header-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .admin-header-stat:nth-child(2) {
+    border-right: 0;
+  }
+
+  .admin-header-stat:nth-child(-n + 2) {
+    border-bottom: 1px solid #e5ebf4;
+  }
+}
+
+.markdown-viewer {
+  overflow-wrap: anywhere;
+}
+
+.chat-message-bubble {
+  max-width: min(44rem, calc(100% - 2.75rem));
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.chat-message-body {
+  max-width: 100%;
+  min-width: 0;
+  position: relative;
+  line-height: 1.5rem;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.chat-message-body .markdown-viewer,
+.chat-message-body .markdown-viewer p,
+.chat-message-body .markdown-viewer li,
+.chat-message-body .markdown-viewer blockquote {
+  max-width: 100%;
+  white-space: normal;
+}
+
+.chat-message-body .markdown-viewer pre,
+.chat-message-body .markdown-viewer table {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.chat-message-body .markdown-viewer.markdown-viewer-preserve-breaks p,
+.chat-message-body .markdown-viewer.markdown-viewer-preserve-breaks li,
+.chat-message-body .markdown-viewer.markdown-viewer-preserve-breaks blockquote {
+  white-space: pre-wrap;
+}
+
+.markdown-viewer > *:first-child {
+  margin-top: 0;
+}
+
+.markdown-viewer > *:last-child {
+  margin-bottom: 0;
+}
+
+.markdown-viewer p,
+.markdown-viewer ul,
+.markdown-viewer ol,
+.markdown-viewer blockquote,
+.markdown-viewer pre,
+.markdown-viewer table {
+  margin: 0.65rem 0;
+}
+
+.markdown-viewer h1,
+.markdown-viewer h2,
+.markdown-viewer h3 {
+  margin: 0.85rem 0 0.45rem;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.markdown-viewer h1 {
+  font-size: 1.25rem;
+}
+
+.markdown-viewer h2 {
+  font-size: 1.1rem;
+}
+
+.markdown-viewer h3 {
+  font-size: 1rem;
+}
+
+.markdown-viewer ul,
+.markdown-viewer ol {
+  padding-left: 1.25rem;
+}
+
+.markdown-viewer ul {
+  list-style: disc;
+}
+
+.markdown-viewer ol {
+  list-style: decimal;
+}
+
+.markdown-viewer li {
+  margin: 0.2rem 0;
+}
+
+.markdown-viewer li > p {
+  margin: 0.25rem 0;
+}
+
+.markdown-viewer input[type="checkbox"] {
+  margin-right: 0.45rem;
+  vertical-align: -0.1rem;
+}
+
+.markdown-viewer .contains-task-list,
+.markdown-viewer ul:has(input[type="checkbox"]) {
+  list-style: none;
+  padding-left: 0;
+}
+
+.markdown-viewer .task-list-item {
+  margin-left: 0;
+}
+
+.markdown-viewer table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  white-space: nowrap;
+}
+
+.markdown-viewer th,
+.markdown-viewer td {
+  border: 1px solid currentColor;
+  padding: 0.35rem 0.5rem;
+  text-align: left;
+}
+
+.markdown-viewer th {
+  font-weight: 700;
+}
+
+.markdown-viewer code {
+  border-radius: 4px;
+  padding: 0.1rem 0.3rem;
+  font-size: 0.92em;
+}
+
+.markdown-viewer pre {
+  overflow-x: auto;
+  padding: 0.75rem;
+  margin: 0;
+}
+
+.markdown-viewer pre code {
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 0.86rem;
+  line-height: 1.65;
+  white-space: pre;
+}
+
+.markdown-copy-button {
+  @apply absolute right-2 top-2 inline-flex h-7 items-center gap-1 border border-slate-200 bg-white px-2 text-xs font-medium text-slate-600 shadow-sm transition-opacity hover:bg-slate-50;
+  border-radius: 6px;
+}
+
+.markdown-code-block {
+  @apply my-3 overflow-hidden border border-slate-800 bg-slate-950;
+  border-radius: 8px;
+}
+
+.markdown-viewer .markdown-code-block pre {
+  background: #020617;
+  color: #f8fafc;
+}
+
+.markdown-viewer .markdown-code-block pre code {
+  display: block;
+  background: transparent;
+  color: #f8fafc;
+}
+
+.markdown-code-toolbar {
+  @apply flex h-9 items-center justify-between border-b border-slate-800 bg-slate-900 px-3 text-xs text-slate-300;
+}
+
+.markdown-code-toolbar button {
+  @apply inline-flex h-7 items-center gap-1 border border-slate-700 bg-slate-950 px-2 text-xs font-medium text-slate-100 hover:bg-slate-800;
+  border-radius: 6px;
+}
+
+.markdown-viewer blockquote {
+  border-left: 3px solid currentColor;
+  padding-left: 0.75rem;
+  opacity: 0.85;
+}
+
+.markdown-viewer a {
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.markdown-viewer-assistant th,
+.markdown-viewer-assistant td {
+  border-color: #cbd5e1;
+}
+
+.markdown-viewer-assistant code {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+
+.markdown-viewer-assistant pre {
+  background: #020617;
+  color: #f8fafc;
+}
+
+.markdown-viewer-assistant pre code {
+  background: transparent;
+  color: #f8fafc;
+}
+
+.markdown-viewer-user th,
+.markdown-viewer-user td {
+  border-color: #64748b;
+}
+
+.markdown-viewer-user code {
+  background: #334155;
+  color: #f8fafc;
+}
+
+.markdown-viewer-user pre {
+  background: #020617;
+  color: #f8fafc;
+}
+
+.markdown-viewer-user pre code {
+  background: transparent;
+  color: #f8fafc;
+}

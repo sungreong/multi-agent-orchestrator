@@ -1,0 +1,15 @@
+node_modules/
+.env
+.env.*
+dist/
+.vite/
+npm-debug.log*
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.csr
+*.jks
+id_rsa*
+id_ed25519*

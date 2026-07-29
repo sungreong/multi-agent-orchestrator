@@ -1,0 +1,115 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+!**/.env.example
+*.local
+*.secret
+*.secrets
+secrets/
+secret/
+credentials/
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.csr
+*.jks
+id_rsa*
+id_ed25519*
+*.token
+*.tokens
+
+# Local application data
+.data/
+backend/.data/
+artifacts/
+.codex/
+.codex-artifacts/
+.codex-screenshots/
+.codegraph/
+*.db
+*.sqlite
+*.sqlite3
+*.db-shm
+*.db-wal
+
+# Personal agent workspace and internal planning notes
+.agents/
+.skillbridge/
+.mps/
+AGENTS.md
+history.md
+.impeccable.md
+multi_agent_platform_requirements_professional_kr.txt
+docs/mvp_requirements_checklist.md
+docs/screenshots/local/
+docs/screenshots/private/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.python-version
+.venv/
+venv/
+env/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+dist/
+build/
+*.egg-info/
+
+# Node / frontend
+node_modules/
+**/node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnpm-store/
+.vite/
+**/.vite/
+frontend/dist/
+frontend/build/
+
+# Test and build outputs
+coverage/
+test-results/
+playwright-report/
+*.tsbuildinfo
+
+# Docker and deployment local overrides
+docker-compose.override.yml
+*.override.yml
+
+# Removed local bootstrap artifacts
+setup.exe
+setup.ps1
+tools/setup-launcher/
+
+# IDE / OS
+.idea/
+.vscode/
+*.code-workspace
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs and temporary files
+logs/
+*.log
+*.tmp
+*.temp
+tmp/
+temp/
+
+AGENTS.md
+.impeccable.md
