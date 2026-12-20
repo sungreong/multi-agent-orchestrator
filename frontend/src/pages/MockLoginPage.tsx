@@ -1,14 +1,24 @@
+import type { User as Account } from "../types/domain";
 import { Clock3, LogIn, Send, ShieldCheck, UserPlus, UserRound } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { findRoute } from "../app/workspaceNavigation";
+import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { createSignupRequest, mockLogin } from "../api/endpoints";
 import { useAuthStore } from "../stores/authStore";
 
 export function MockLoginPage() {
+  const [path, setPath] = useState(() => location.pathname);
+  const destination = findRoute(path);
+  useEffect(() => {
+    document.title = "로그인 · Agent Platform";
+    const syncPath = () => setPath(location.pathname);
+    window.addEventListener("popstate", syncPath);
+    return () => window.removeEventListener("popstate", syncPath);
+  }, []);
   const queryClient = useQueryClient();
   const setAuth = useAuthStore((state) => state.setAuth);
-  const [pendingRole, setPendingRole] = useState<"user" | "admin" | null>(null);
+  const [pendingRole, setPendingRole] = useState<Account["role"] | null>(null);
   const [loginEmail, setLoginEmail] = useState("");
   const [signupEmail, setSignupEmail] = useState("");
   const [signupName, setSignupName] = useState("");
@@ -17,7 +27,7 @@ export function MockLoginPage() {
   const [signupMessage, setSignupMessage] = useState("");
   const [signupError, setSignupError] = useState("");
 
-  async function login(role: "user" | "admin") {
+  async function login(role: Account["role"]) {
     if (pendingRole) return;
     setPendingRole(role);
     try {
@@ -61,6 +71,10 @@ export function MockLoginPage() {
             <span>Multi Agent Platform</span>
           </h1>
           <p className="mt-2 text-sm text-slate-600">등록된 계정은 이메일로 진입하고, 새 사용자는 가입 요청을 보냅니다.</p>
+          {destination && <p className="mt-2 text-sm font-medium text-indigo-700">
+            로그인 후 열 화면 · {destination.label}
+            {destination.path.startsWith("/admin") && " (권한 필요)"}
+          </p>}
         </div>
         <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_24rem]">
           <section className="grid gap-3">
@@ -68,14 +82,17 @@ export function MockLoginPage() {
               <span className="label">로그인 이메일</span>
               <input
                 className="input mt-2"
-                placeholder="비워두면 기본 데모 계정으로 진입"
+                placeholder="등록된 이메일 입력"
                 value={loginEmail}
                 onChange={(event) => setLoginEmail(event.target.value)}
               />
             </label>
-            <div className="grid gap-3 md:grid-cols-2">
+            {loginEmail.trim() ? <button className="button button-primary" disabled={Boolean(pendingRole)}
+              onClick={() => login("user")}>등록된 권한으로 로그인</button> : <>
+            <p className="text-sm font-medium">데모 계정으로 체험</p>
+            <div className="grid gap-3 md:grid-cols-3">
               <button
-                className="panel flex min-h-36 items-start justify-between p-5 text-left hover:border-slate-900"
+                className="panel flex flex-col gap-2 items-start justify-between p-4 text-left hover:border-slate-900"
                 disabled={Boolean(pendingRole)}
                 onClick={() => login("user")}
               >
@@ -84,14 +101,30 @@ export function MockLoginPage() {
                     <UserRound size={18} />
                   </span>
                   <span className="mt-4 block text-lg font-semibold">일반 사용자</span>
-                  <span className="mt-1 block text-sm text-slate-500">Hub, Studio, Chat</span>
+                  <span className="mt-1 block text-sm text-slate-500">채팅, 제작, 테스트</span>
                 </span>
                 <span className="button h-9 px-2 text-xs">
                   <LogIn size={14} /> {pendingRole === "user" ? "진입 중" : "진입"}
                 </span>
               </button>
               <button
-                className="panel flex min-h-36 items-start justify-between p-5 text-left hover:border-slate-900"
+                className="panel flex flex-col gap-2 items-start justify-between p-4 text-left hover:border-slate-900"
+                disabled={Boolean(pendingRole)}
+                onClick={() => login("operator")}
+              >
+                <span>
+                  <span className="flex h-9 w-9 items-center justify-center border border-slate-200 bg-slate-50" style={{ borderRadius: 8 }}>
+                    <ShieldCheck size={18} />
+                  </span>
+                  <span className="mt-4 block text-lg font-semibold">운영자</span>
+                  <span className="mt-1 block text-sm text-slate-500">배포 검토, 이슈 처리</span>
+                </span>
+                <span className="button h-9 px-2 text-xs">
+                  <LogIn size={14} /> {pendingRole === "operator" ? "진입 중" : "진입"}
+                </span>
+              </button>
+              <button
+                className="panel flex flex-col gap-2 items-start justify-between p-4 text-left hover:border-slate-900"
                 disabled={Boolean(pendingRole)}
                 onClick={() => login("admin")}
               >
@@ -100,13 +133,13 @@ export function MockLoginPage() {
                     <ShieldCheck size={18} />
                   </span>
                   <span className="mt-4 block text-lg font-semibold">관리자</span>
-                  <span className="mt-1 block text-sm text-slate-500">Admin Governance</span>
+                  <span className="mt-1 block text-sm text-slate-500">운영 및 시스템 관리</span>
                 </span>
                 <span className="button h-9 px-2 text-xs">
                   <LogIn size={14} /> {pendingRole === "admin" ? "진입 중" : "진입"}
                 </span>
               </button>
-            </div>
+            </div></>}
           </section>
 
           <form className="panel grid gap-3 p-4" onSubmit={submitSignup}>
@@ -116,7 +149,7 @@ export function MockLoginPage() {
               </span>
               <div>
                 <h2 className="font-semibold text-slate-950">회원가입 요청</h2>
-                <p className="mt-1 text-xs leading-5 text-slate-500">요청은 관리자 사용자 탭에서 승인됩니다.</p>
+                <p className="mt-1 text-xs leading-5 text-slate-500">관리자가 시스템 관리에서 가입 요청을 검토합니다.</p>
               </div>
             </div>
             <label>

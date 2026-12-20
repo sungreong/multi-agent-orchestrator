@@ -61,7 +61,7 @@ export function ToolMultiSelect({
       if (filter === "selected" && !selectedSet.has(tool.id)) return false;
       if (filter === "available" && selectedSet.has(tool.id)) return false;
       if (!keyword) return true;
-      return [tool.name, tool.description, tool.tool_type, tool.group_name, ...(tool.package_names ?? [])]
+      return [tool.name, tool.description, tool.tool_type === "grep" ? "문서 버전 이력 히스토리 비교 과거 원문 history version" : "", tool.tool_type, tool.group_name, ...(tool.package_names ?? [])]
         .join(" ")
         .toLowerCase()
         .includes(keyword);
@@ -156,7 +156,7 @@ export function ToolMultiSelect({
         </div>
 
         <div className={`${compact ? "mt-2" : "mt-3"} flex flex-wrap items-center gap-2`}>
-          <div className="search-field min-w-64 flex-1">
+          <div className="search-field min-w-0 flex-1 basis-60">
             <Search className="search-field-icon" size={15} />
             <input
               className="input search-field-input-sm h-9"
@@ -241,6 +241,7 @@ export function ToolMultiSelect({
                     {isRequired ? requiredToolDescription(tool) : tool.description || "설명 없음"}
                   </span>
                   <span className={`${compact ? "mt-1.5" : "mt-2"} flex flex-wrap gap-1.5`}>
+                    {tool.tool_type === "grep" && <ToolMeta label="문서 버전·이력" />}
                     <ToolMeta label={tool.group_name || "기본"} />
                     <ToolMeta label={`v${tool.version_number}`} />
                     <ToolMeta label={tool.tool_type} />
@@ -291,7 +292,7 @@ function ToolMeta({ label }: { label: string }) {
 
 function requiredToolDescription(tool: ToolSummary) {
   if (tool.tool_type === "rag") return "RAG 문서 사용 중: 질문 의미와 가까운 문서 청크 검색";
-  if (tool.tool_type === "grep") return "RAG 문서 사용 중: 정확 키워드의 줄과 제목 문맥 검색";
+  if (tool.tool_type === "grep") return "RAG 문서 사용 중: 정확 키워드의 줄과 제목 문맥 검색, 버전 비교 및 과거 배포본 조회";
   return "문서 검색에 필요한 필수 툴";
 }
 

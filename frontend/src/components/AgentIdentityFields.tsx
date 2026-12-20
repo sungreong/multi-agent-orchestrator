@@ -51,8 +51,7 @@ export function AgentIdentityFields({
           onChange={(event) => onDescriptionChange(event.target.value)}
         />
         <span className="text-xs leading-5 text-slate-500">
-          이 설명은 멀티에이전트 플래너가 어떤 에이전트를 호출할지 판단할 때 우선 참고합니다. 언제 사용해야 하는지,
-          다루는 업무 범위, 호출하지 말아야 할 요청을 구체적으로 적어주세요.
+          어떤 질문에 이 에이전트를 사용하면 좋을지 적어 주세요. 여러 에이전트 중 적합한 대상을 고를 때 활용합니다.
         </span>
       </label>
     </div>

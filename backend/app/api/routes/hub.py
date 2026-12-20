@@ -11,22 +11,22 @@ from app.core.security import get_current_user
 from app.models.agent import AgentVersion
 from app.models.run import AgentRunAgent
 from app.models.user import User
+from app.services.release_metadata import release_identity
 from app.repositories.agent_repository import AgentRepository
 from app.schemas.agent import AgentCard
 
 router = APIRouter(prefix="/api/hub", tags=["hub"])
 
 
-def to_card(agent, usage_count: int = 0) -> AgentCard | None:
-    version = next((item for item in agent.versions if item.id == agent.current_published_version_id), None)
-    if version is None or version.lifecycle_status != "published":
-        return None
+def to_card(version: AgentVersion, usage_count: int = 0) -> AgentCard:
+    agent = version.agent
+    identity = release_identity(version)
     return AgentCard(
         agent_id=agent.id,
         version_id=version.id,
-        name=agent.name,
-        short_description=agent.short_description,
-        long_description=agent.long_description,
+        name=identity["name"],
+        short_description=identity["short_description"],
+        long_description=identity["long_description"],
         creator_department=None,
         version_number=version.version_number,
         model_name=version.model_name,
@@ -46,6 +46,7 @@ async def agent_usage_counts(session: AsyncSession, agent_ids: list[str]) -> dic
         select(AgentVersion.agent_id, func.count(AgentRunAgent.id))
         .join(AgentRunAgent, AgentRunAgent.agent_version_id == AgentVersion.id)
         .where(AgentVersion.agent_id.in_(agent_ids))
+        .where(func.coalesce(AgentRunAgent.snapshot_json["purpose"].as_string(), "") != "studio_test")
         .group_by(AgentVersion.agent_id)
     )
     return {agent_id: int(count) for agent_id, count in rows.all()}
@@ -56,10 +57,9 @@ async def list_hub_agents(
     session: AsyncSession = Depends(get_session),
     _user: User = Depends(get_current_user),
 ) -> list[AgentCard]:
-    agents = await AgentRepository(session).list_published()
-    usage_counts = await agent_usage_counts(session, [agent.id for agent in agents])
-    cards = [to_card(agent, usage_counts.get(agent.id, 0)) for agent in agents]
-    return [card for card in cards if card is not None]
+    versions = await AgentRepository(session).list_published_versions()
+    usage_counts = await agent_usage_counts(session, [version.agent_id for version in versions])
+    return [to_card(version, usage_counts.get(version.agent_id, 0)) for version in versions]
 
 
 @router.get("/agents/{agent_id}", response_model=AgentCard)
@@ -68,11 +68,8 @@ async def get_hub_agent(
     session: AsyncSession = Depends(get_session),
     _user: User = Depends(get_current_user),
 ) -> AgentCard:
-    agent = await AgentRepository(session).get_agent(agent_id)
-    if agent is None or agent.status != "published" or agent.visibility != "official":
+    versions = await AgentRepository(session).list_published_versions(agent_id)
+    if not versions:
         raise ApiError("not_found", "Published agent not found", status.HTTP_404_NOT_FOUND)
-    usage_counts = await agent_usage_counts(session, [agent.id])
-    card = to_card(agent, usage_counts.get(agent.id, 0))
-    if card is None:
-        raise ApiError("not_found", "Published agent version not found", status.HTTP_404_NOT_FOUND)
-    return card
+    usage_counts = await agent_usage_counts(session, [agent_id])
+    return to_card(versions[0], usage_counts.get(agent_id, 0))

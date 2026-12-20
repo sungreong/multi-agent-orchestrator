@@ -1,23 +1,23 @@
 from __future__ import annotations
 
-import hashlib
 import re
-from datetime import UTC, datetime
-from starlette import status
+
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette import status
 
-from app.agent_runtime.agent_io import build_tool_context, model_config
+from app.agent_runtime.agent_io import model_config
 from app.agent_runtime.llm.factory import get_llm_client
 from app.core.config import get_settings
 from app.core.errors import ApiError
 from app.models.agent import Agent, AgentVersion, PromptAsset, PublishRequest
 from app.models.guardrail import GuardrailReport
 from app.models.knowledge import AgentKnowledgeChunk
-from app.models.tool import AgentVersionTool
 from app.models.user import User
 from app.repositories.agent_repository import AgentRepository
-from app.schemas.agent import AgentCreate, AgentDraftUpdate
+from app.schemas.agent import AgentCreate, AgentDraftUpdate, DocumentLabels
+from app.services import agent_versions, release_models
+from app.services import document_revisions as revisions
 from app.services.audit_service import write_audit
 from app.services.builtin_tools import (
     MARKDOWN_GREP_TOOL_NAME,
@@ -26,18 +26,19 @@ from app.services.builtin_tools import (
     is_contextual_tool_type,
     run_contextual_tool,
 )
-from app.services.guardrail_service import GuardrailService
+from app.services.document_research import document_settings
 from app.services.grep_keyword_service import grep_keywords
-from app.services.model_profile_service import ModelProfileService
+from app.services.guardrail_service import GuardrailService
 from app.services.markdown_context_search_service import MarkdownContextSearchService
+from app.services.model_profile_service import ModelProfileService
 from app.services.prompt_compile_service import PromptCompileService
 from app.services.prompt_file_service import PromptFileService
 from app.services.rag_service import RagIndexService
 from app.services.release_metadata import agent_identity_snapshot
 from app.services.search_query_rewriter import rewrite_search_query
 from app.services.system_settings_service import SystemSettingsService
-from app.services.tool_service import ToolService
 from app.services.tool_payload import build_tool_payload
+from app.services.tool_service import ToolService
 
 
 class AgentService:
@@ -76,7 +77,7 @@ class AgentService:
             model_name=model_name,
             temperature=payload.temperature,
             max_output_tokens=payload.max_output_tokens,
-            runtime_config_json=self._runtime_config_with_examples({}, payload.example_questions),
+            runtime_config_json=self._runtime_config_with_examples({"search_mode": payload.search_mode}, payload.example_questions),
         )
         self.session.add(version)
         if payload.tool_ids:
@@ -90,7 +91,7 @@ class AgentService:
             entity_type="agent",
             entity_id=agent.id,
             request_id=request_id,
-            metadata={"after": self._agent_snapshot(agent, version, tool_ids=payload.tool_ids)},
+            metadata={"after": agent_versions.agent_snapshot(agent, version, tool_ids=payload.tool_ids)},
         )
         await self.session.commit()
         return await self.repo.get_agent(agent.id) or agent
@@ -106,10 +107,13 @@ class AgentService:
     async def update_draft(
         self, user: User, agent_id: str, payload: AgentDraftUpdate, request_id: str
     ) -> Agent:
+        await revisions.lock_agent(self.session, agent_id)
         agent = await self.require_agent_access(user, agent_id)
         version = await self.repo.get_draft_version(agent.id)
-        before = self._agent_snapshot(agent, version)
+        before = agent_versions.agent_snapshot(agent, version)
         updates = payload.model_dump(exclude_unset=True)
+        if version and updates.get("system_prompt") == version.system_prompt:
+            updates.pop("system_prompt", None)
         if "system_prompt" in updates:
             runtime_settings = await SystemSettingsService(self.session).get_runtime_settings()
             self._require_prompt_within_limit(updates["system_prompt"], runtime_settings.max_prompt_chars)
@@ -121,7 +125,7 @@ class AgentService:
                 updates.get("model_provider", version.model_provider if version else "fake"),
                 updates.get("model_name", version.model_name if version else "fake-deterministic"),
             )
-        if version is not None and not self._draft_update_has_changes(agent, version, updates, resolved_model):
+        if version is not None and not agent_versions.draft_update_has_changes(agent, version, updates, resolved_model):
             return agent
         if version is None:
             latest = max((item.version_number for item in agent.versions), default=0)
@@ -154,6 +158,8 @@ class AgentService:
                 user, version, updates["tool_ids"], request_id, commit=False
             )
         version_config = dict(version.runtime_config_json or {})
+        if updates.get("search_mode"):
+            version_config["search_mode"] = updates["search_mode"]
         version_config["agent_identity"] = agent_identity_snapshot(agent)
         version.runtime_config_json = version_config
         await write_audit(
@@ -165,7 +171,7 @@ class AgentService:
             request_id=request_id,
             metadata={
                 "before": before,
-                "after": self._agent_snapshot(
+                "after": agent_versions.agent_snapshot(
                     agent,
                     version,
                     tool_ids=updates.get("tool_ids") if "tool_ids" in updates else None,
@@ -178,8 +184,9 @@ class AgentService:
         return await self.repo.get_agent(updated_agent_id) or agent
 
     async def _create_next_draft_snapshot(self, agent: Agent, source_version: AgentVersion) -> AgentVersion:
-        self._mark_draft_snapshot(agent, source_version)
-        return await self._copy_version_as_draft(
+        agent_versions.mark_draft_snapshot(agent, source_version)
+        return await agent_versions.copy_version_as_draft(
+            self.session,
             agent,
             source_version,
             runtime_config_overrides={"previous_draft_version_id": source_version.id},
@@ -192,6 +199,7 @@ class AgentService:
         source_version_id: str,
         request_id: str,
     ) -> Agent:
+        await revisions.lock_agent(self.session, agent_id)
         agent = await self.require_agent_access(user, agent_id)
         source_version = await self.repo.get_version(source_version_id)
         if source_version is None or source_version.agent_id != agent.id:
@@ -199,15 +207,16 @@ class AgentService:
         current_draft = await self.repo.get_draft_version(agent.id)
         if current_draft is not None and current_draft.id == source_version.id:
             return agent
-        before = self._agent_snapshot(agent, current_draft)
+        before = agent_versions.agent_snapshot(agent, current_draft)
         if current_draft is not None:
-            self._mark_draft_snapshot(agent, current_draft)
+            agent_versions.mark_draft_snapshot(agent, current_draft)
 
-        identity = self._version_identity(source_version) or agent_identity_snapshot(agent)
+        identity = agent_versions.version_identity(source_version) or agent_identity_snapshot(agent)
         agent.name = identity["name"] or agent.name
         agent.short_description = identity["short_description"]
         agent.long_description = identity["long_description"]
-        restored = await self._copy_version_as_draft(
+        restored = await agent_versions.copy_version_as_draft(
+            self.session,
             agent,
             source_version,
             runtime_config_overrides={
@@ -224,144 +233,12 @@ class AgentService:
             request_id=request_id,
             metadata={
                 "before": before,
-                "after": self._agent_snapshot(agent, restored),
+                "after": agent_versions.agent_snapshot(agent, restored),
                 "source_version_id": source_version.id,
             },
         )
         await self.session.commit()
         return await self.repo.get_agent(agent.id) or agent
-
-    def _mark_draft_snapshot(self, agent: Agent, version: AgentVersion) -> None:
-        config = dict(version.runtime_config_json or {})
-        config["agent_identity"] = config.get("agent_identity") or agent_identity_snapshot(agent)
-        config["draft_saved_at"] = datetime.now(UTC).isoformat()
-        version.lifecycle_status = "draft_snapshot"
-        version.runtime_config_json = config
-
-    async def _copy_version_as_draft(
-        self,
-        agent: Agent,
-        source_version: AgentVersion,
-        *,
-        runtime_config_overrides: dict | None = None,
-    ) -> AgentVersion:
-        files = PromptFileService()
-        full_prompt = files.read_version_system_prompt(source_version)
-        prompt_extension = (
-            source_version.system_prompt_path.rsplit(".", 1)[-1]
-            if source_version.system_prompt_path
-            else "txt"
-        )
-        prompt_ref_id, prompt_path, prompt_preview = files.write_text(
-            "system_prompts",
-            full_prompt,
-            prompt_extension,
-        )
-        runtime_config = dict(source_version.runtime_config_json or {})
-        runtime_config.pop("draft_saved_at", None)
-        runtime_config.update(runtime_config_overrides or {})
-        next_version = AgentVersion(
-            agent_id=agent.id,
-            version_number=max((item.version_number for item in agent.versions), default=0) + 1,
-            lifecycle_status="draft",
-            system_prompt=prompt_preview,
-            system_prompt_ref_id=prompt_ref_id,
-            system_prompt_path=prompt_path,
-            model_provider=source_version.model_provider,
-            model_name=source_version.model_name,
-            temperature=source_version.temperature,
-            max_output_tokens=source_version.max_output_tokens,
-            runtime_config_json=runtime_config,
-        )
-        self.session.add(next_version)
-        await self.session.flush()
-
-        asset_id_map: dict[str, str] = {}
-        rag_index = RagIndexService(self.session)
-        for asset in sorted(source_version.prompt_assets, key=lambda item: item.sort_order):
-            content = files.read_prompt_asset(asset)
-            content_ref_id, content_path, content_preview = files.write_text(
-                "prompt_assets",
-                content,
-                asset.file_type,
-            )
-            cloned_asset = PromptAsset(
-                agent_version_id=next_version.id,
-                file_name=asset.file_name,
-                file_type=asset.file_type,
-                source_type=asset.source_type,
-                usage_mode=asset.usage_mode,
-                content_text=content_preview,
-                content_ref_id=content_ref_id,
-                content_path=content_path,
-                checksum=hashlib.sha256(content.encode()).hexdigest(),
-                file_size=len(content.encode()),
-                sort_order=asset.sort_order,
-            )
-            self.session.add(cloned_asset)
-            await self.session.flush()
-            asset_id_map[asset.id] = cloned_asset.id
-            await rag_index.index_asset(cloned_asset)
-
-        system_asset_id = runtime_config.get("system_prompt_asset_id")
-        if system_asset_id in asset_id_map:
-            runtime_config["system_prompt_asset_id"] = asset_id_map[system_asset_id]
-            next_version.runtime_config_json = runtime_config
-
-        for link in sorted(source_version.tool_links, key=lambda item: item.sort_order):
-            if link.tool_id:
-                self.session.add(
-                    AgentVersionTool(
-                        agent_version_id=next_version.id,
-                        tool_id=link.tool_id,
-                        sort_order=link.sort_order,
-                    )
-                )
-
-        return next_version
-
-    def _draft_update_has_changes(
-        self,
-        agent: Agent,
-        version: AgentVersion,
-        updates: dict,
-        resolved_model: tuple[str, str] | None,
-    ) -> bool:
-        for field in ["name", "short_description", "long_description"]:
-            if field in updates and getattr(agent, field) != updates[field]:
-                return True
-        if "system_prompt" in updates:
-            current_prompt = PromptFileService().read_version_system_prompt(version)
-            if current_prompt != updates["system_prompt"]:
-                return True
-        if "temperature" in updates and version.temperature != updates["temperature"]:
-            return True
-        if "max_output_tokens" in updates and version.max_output_tokens != updates["max_output_tokens"]:
-            return True
-        if "example_questions" in updates and list(version.example_questions) != updates["example_questions"]:
-            return True
-        if resolved_model is not None and (version.model_provider, version.model_name) != resolved_model:
-            return True
-        if "tool_ids" in updates and updates["tool_ids"] is not None:
-            current_tool_ids = [
-                link.tool_id
-                for link in sorted(version.tool_links, key=lambda item: item.sort_order)
-                if link.tool_id
-            ]
-            if current_tool_ids != updates["tool_ids"]:
-                return True
-        return False
-
-    @staticmethod
-    def _version_identity(version: AgentVersion) -> dict[str, str] | None:
-        identity = (version.runtime_config_json or {}).get("agent_identity")
-        if not isinstance(identity, dict):
-            return None
-        return {
-            "name": str(identity.get("name") or ""),
-            "short_description": str(identity.get("short_description") or ""),
-            "long_description": str(identity.get("long_description") or ""),
-        }
 
     async def upload_prompt_asset(
         self,
@@ -373,57 +250,15 @@ class AgentService:
         *,
         source_type: str = "file",
         usage_mode: str = "prompt_context",
+        restored_from: int | None = None,
+        revision_note: str = "",
+        revision_reason: str = "",
+        labels: DocumentLabels | None = None,
     ) -> PromptAsset:
-        agent = await self.require_agent_access(user, agent_id)
-        version = await self.repo.get_draft_version(agent.id)
-        if version is None:
-            raise ApiError("no_draft", "Agent does not have an editable draft")
-        settings = await SystemSettingsService(self.session).get_runtime_settings()
-        usage_mode = self._validate_asset_usage_mode(usage_mode)
-        source_type = source_type if source_type in {"file", "text"} else "file"
-        file_type = self._validate_asset_extension(file_name, settings.prompt_asset_allowed_extensions)
-        content = self._parse_prompt_asset_content(content, settings.prompt_asset_parse_mode)
-        self._require_asset_within_policy(version, content, usage_mode, settings)
-        guardrail = self.guardrails.validate_file(file_name, content)
-        if guardrail.is_blocking:
-            raise ApiError("guardrail_blocked", "Prompt asset failed guardrail checks", details=guardrail.to_checks())
-        content_ref_id, content_path, content_preview = PromptFileService().write_text(
-            "prompt_assets", content, file_type
+        return await revisions.upload(
+            self, user, agent_id, file_name, content, request_id, source_type, usage_mode,
+            restored_from, revision_note, labels, revision_reason,
         )
-        asset = PromptAsset(
-            agent_version_id=version.id,
-            file_name=file_name,
-            file_type=file_type,
-            source_type=source_type,
-            usage_mode=usage_mode,
-            content_text=content_preview,
-            content_ref_id=content_ref_id,
-            content_path=content_path,
-            checksum=hashlib.sha256(content.encode()).hexdigest(),
-            file_size=len(content.encode()),
-            sort_order=len(version.prompt_assets),
-        )
-        self.session.add(asset)
-        await self.session.flush()
-        chunk_count = await RagIndexService(self.session).index_asset(asset)
-        if usage_mode == "rag":
-            await self._attach_rag_document_tools(user, version, request_id)
-        await write_audit(
-            self.session,
-            actor_user_id=user.id,
-            action="prompt_asset.created",
-            entity_type="agent",
-            entity_id=agent.id,
-            request_id=request_id,
-            metadata={
-                "asset_id": asset.id,
-                "source_type": source_type,
-                "usage_mode": usage_mode,
-                "rag_chunk_count": chunk_count,
-            },
-        )
-        await self.session.commit()
-        return asset
 
     async def create_text_prompt_asset(
         self,
@@ -434,10 +269,14 @@ class AgentService:
         content: str,
         usage_mode: str,
         request_id: str,
+        labels: DocumentLabels | None = None,
     ) -> PromptAsset:
         safe_type = file_type.lower().lstrip(".")
         if safe_type not in {"md", "txt"}:
             raise ApiError("invalid_file_type", "Only txt and md text assets are allowed")
+        title = title.strip()
+        if not title:
+            raise ApiError("invalid_name", "문서 이름을 입력하세요.")
         file_name = title if title.lower().endswith(f".{safe_type}") else f"{title}.{safe_type}"
         return await self.upload_prompt_asset(
             user,
@@ -447,6 +286,7 @@ class AgentService:
             request_id,
             source_type="text",
             usage_mode=usage_mode,
+            labels=labels,
         )
 
     async def update_prompt_asset_mode(
@@ -457,10 +297,7 @@ class AgentService:
         usage_mode: str,
         request_id: str,
     ) -> PromptAsset:
-        agent = await self.require_agent_access(user, agent_id)
-        version = await self.repo.get_draft_version(agent.id)
-        if version is None:
-            raise ApiError("no_draft", "Agent does not have an editable draft")
+        version = await revisions.draft_for_write(self, user, agent_id)
         asset = await self.session.get(PromptAsset, asset_id)
         if asset is None or asset.agent_version_id != version.id:
             raise ApiError("not_found", "Prompt asset not found", status.HTTP_404_NOT_FOUND)
@@ -471,7 +308,13 @@ class AgentService:
             if rag_asset_count >= settings.max_rag_assets_per_agent:
                 raise ApiError("rag_asset_limit_exceeded", "RAG document count exceeds admin policy")
         before = asset.usage_mode
+        if before == next_usage_mode:
+            return asset
+        if "system_prompt" in {before, next_usage_mode}:
+            raise ApiError("prompt_in_use", "시스템 지시문 전용 메뉴를 사용하세요.", 409)
+        parent_id = await revisions.preserve(self.session, version, asset, user)
         asset.usage_mode = next_usage_mode
+        revisions.record(self.session, version, asset, user, "mode", parent_id=parent_id)
         chunk_count = await RagIndexService(self.session).index_asset(asset)
         if asset.usage_mode == "rag":
             await self._attach_rag_document_tools(user, version, request_id)
@@ -490,21 +333,22 @@ class AgentService:
     async def use_prompt_asset_as_system_prompt(
         self, user: User, agent_id: str, asset_id: str, request_id: str
     ) -> Agent:
-        agent = await self.require_agent_access(user, agent_id)
-        version = await self.repo.get_draft_version(agent.id)
-        if version is None:
-            raise ApiError("no_draft", "Agent does not have an editable draft")
+        version = await revisions.draft_for_write(self, user, agent_id)
         asset = await self.session.get(PromptAsset, asset_id)
         if asset is None or asset.agent_version_id != version.id:
             raise ApiError("not_found", "Prompt asset not found", status.HTTP_404_NOT_FOUND)
-        content = PromptFileService().read_prompt_asset(asset)
+        content = revisions.original_text(asset)
         runtime_settings = await SystemSettingsService(self.session).get_runtime_settings()
         self._require_prompt_within_limit(content, runtime_settings.max_prompt_chars)
         self._require_system_prompt_guardrail_pass(content)
         for item in version.prompt_assets:
             if item.usage_mode == "system_prompt":
+                parent_id = await revisions.preserve(self.session, version, item, user)
                 item.usage_mode = "prompt_context"
+                revisions.record(self.session, version, item, user, "mode", parent_id=parent_id)
+        parent_id = await revisions.preserve(self.session, version, asset, user)
         asset.usage_mode = "system_prompt"
+        revisions.record(self.session, version, asset, user, "promoted", parent_id=parent_id)
         await RagIndexService(self.session).delete_asset_index(asset.id)
         prompt_ref_id, prompt_path, prompt_preview = PromptFileService().write_text(
             "system_prompts", content, asset.file_type
@@ -520,12 +364,12 @@ class AgentService:
             actor_user_id=user.id,
             action="prompt_asset.used_as_system_prompt",
             entity_type="agent",
-            entity_id=agent.id,
+            entity_id=agent_id,
             request_id=request_id,
             metadata={"asset_id": asset.id, "file_name": asset.file_name},
         )
         await self.session.commit()
-        return await self.repo.get_agent(agent.id) or agent
+        return await self.repo.get_agent(agent_id)
 
     async def rebuild_rag_index(self, user: User, agent_id: str, request_id: str) -> tuple[AgentVersion, int]:
         agent = await self.require_agent_access(user, agent_id)
@@ -578,11 +422,13 @@ class AgentService:
         match_mode: str = "any",
         context_lines: int = 4,
         max_results: int = 8,
-    ) -> tuple[AgentVersion, list, list[str]]:
+        offset: int = 0,
+    ) -> tuple[AgentVersion, list, list[str], int | None]:
         agent = await self.require_agent_access(user, agent_id)
         version = await self._resolve_version_for_rag_search(agent, version_id)
         keywords = grep_keywords(query)
-        results = await MarkdownContextSearchService(self.session).search(
+        search = MarkdownContextSearchService(self.session)
+        results = await search.search(
             version.id,
             keywords,
             prompt_asset_ids=prompt_asset_ids,
@@ -590,8 +436,9 @@ class AgentService:
             match_mode=match_mode,
             context_lines=context_lines,
             max_results=max_results,
+            offset=offset,
         )
-        return version, results, keywords
+        return version, results, keywords, search.next_offset
 
     async def create_publish_request(
         self,
@@ -599,7 +446,10 @@ class AgentService:
         agent_id: str,
         request_id: str,
         release_note: str = "",
+        documents: list | None = None,
+        *, expected_draft_id: str | None = None, expected_published_id: str | None = None,
     ) -> PublishRequest:
+        await revisions.lock_agent(self.session, agent_id)
         agent = await self.require_agent_access(user, agent_id)
         version = await self.repo.get_draft_version(agent.id)
         if version is None:
@@ -609,6 +459,13 @@ class AgentService:
         )
         if existing is not None:
             raise ApiError("publish_request_pending", "Agent already has a pending publish request")
+        if agent.status == "archived":
+            raise ApiError("invalid_state", "보관된 에이전트는 배포할 수 없습니다.", 409)
+        if expected_draft_id is not None and (
+            expected_draft_id != version.id or expected_published_id != agent.current_published_version_id
+        ):
+            raise ApiError("stale_release", "초안 또는 운영 버전이 변경됐습니다. 변경 내역을 다시 확인하세요.", 409)
+        revisions.check_manifest(version, documents)
         self._require_publish_examples(version)
         version = await self._ensure_rag_tool_for_version(user, version, request_id)
         full_prompt = PromptFileService().read_version_system_prompt(version)
@@ -625,11 +482,9 @@ class AgentService:
             )
             await self.session.commit()
             raise ApiError("guardrail_blocked", "Publish request blocked by guardrails", details=guardrail.to_checks())
-        review_version, rag_chunk_count = await self._clone_version_for_publish_review(
-            agent,
-            version,
-            request_id,
-            release_note,
+        release_note = self._normalize_release_note(release_note)
+        review_version, rag_chunk_count = await agent_versions.copy_version_for_publish_review(
+            self.session, agent, version, request_id, release_note, full_prompt,
         )
         if guardrail is not None:
             self.session.add(
@@ -663,7 +518,7 @@ class AgentService:
                 "source_draft_version_id": version.id,
                 "review_version_id": review_version.id,
                 "previous_published_version_id": agent.current_published_version_id,
-                "release_note": self._normalize_release_note(release_note),
+                "release_note": release_note,
                 "rag_chunk_count": rag_chunk_count,
             },
         )
@@ -671,6 +526,7 @@ class AgentService:
         return publish_request
 
     async def cancel_pending_publish_request(self, user: User, agent_id: str, request_id: str) -> None:
+        await revisions.lock_agent(self.session, agent_id)
         agent = await self.require_agent_access(user, agent_id)
         publish_request = await self.session.scalar(
             select(PublishRequest).where(
@@ -692,7 +548,7 @@ class AgentService:
                 "agent_version_id": publish_request.agent_version_id,
                 "status": publish_request.status,
             },
-            "agent": self._agent_snapshot(agent, review_version),
+            "agent": agent_versions.agent_snapshot(agent, review_version),
         }
         await self.session.execute(
             delete(AgentKnowledgeChunk).where(AgentKnowledgeChunk.agent_version_id == review_version.id)
@@ -806,88 +662,6 @@ class AgentService:
             raise ApiError("not_found", "Agent version not found", status.HTTP_404_NOT_FOUND)
         return max(agent.versions, key=lambda item: item.version_number)
 
-    async def _clone_version_for_publish_review(
-        self,
-        agent: Agent,
-        source_version: AgentVersion,
-        request_id: str,
-        release_note: str,
-    ) -> tuple[AgentVersion, int]:
-        files = PromptFileService()
-        full_prompt = files.read_version_system_prompt(source_version)
-        prompt_extension = source_version.system_prompt_path.rsplit(".", 1)[-1] if source_version.system_prompt_path else "txt"
-        prompt_ref_id, prompt_path, prompt_preview = files.write_text(
-            "system_prompts",
-            full_prompt,
-            prompt_extension,
-        )
-        runtime_config = dict(source_version.runtime_config_json or {})
-        runtime_config["source_draft_version_id"] = source_version.id
-        runtime_config["build_request_id"] = request_id
-        runtime_config["release_note"] = self._normalize_release_note(release_note)
-        runtime_config["release_status"] = "pending_review"
-        runtime_config["previous_published_version_id"] = agent.current_published_version_id
-        runtime_config["agent_identity"] = agent_identity_snapshot(agent)
-        review_version = AgentVersion(
-            agent_id=agent.id,
-            version_number=max((item.version_number for item in agent.versions), default=0) + 1,
-            lifecycle_status="pending_review",
-            system_prompt=prompt_preview,
-            system_prompt_ref_id=prompt_ref_id,
-            system_prompt_path=prompt_path,
-            model_provider=source_version.model_provider,
-            model_name=source_version.model_name,
-            temperature=source_version.temperature,
-            max_output_tokens=source_version.max_output_tokens,
-            runtime_config_json=runtime_config,
-        )
-        self.session.add(review_version)
-        await self.session.flush()
-
-        asset_id_map: dict[str, str] = {}
-        rag_index = RagIndexService(self.session)
-        rag_chunk_count = 0
-        for asset in sorted(source_version.prompt_assets, key=lambda item: item.sort_order):
-            content = files.read_prompt_asset(asset)
-            content_ref_id, content_path, content_preview = files.write_text(
-                "prompt_assets",
-                content,
-                asset.file_type,
-            )
-            cloned_asset = PromptAsset(
-                agent_version_id=review_version.id,
-                file_name=asset.file_name,
-                file_type=asset.file_type,
-                source_type=asset.source_type,
-                usage_mode=asset.usage_mode,
-                content_text=content_preview,
-                content_ref_id=content_ref_id,
-                content_path=content_path,
-                checksum=hashlib.sha256(content.encode()).hexdigest(),
-                file_size=len(content.encode()),
-                sort_order=asset.sort_order,
-            )
-            self.session.add(cloned_asset)
-            await self.session.flush()
-            asset_id_map[asset.id] = cloned_asset.id
-            rag_chunk_count += await rag_index.index_asset(cloned_asset)
-
-        system_asset_id = runtime_config.get("system_prompt_asset_id")
-        if system_asset_id in asset_id_map:
-            runtime_config["system_prompt_asset_id"] = asset_id_map[system_asset_id]
-            review_version.runtime_config_json = runtime_config
-
-        for link in sorted(source_version.tool_links, key=lambda item: item.sort_order):
-            if link.tool_id:
-                self.session.add(
-                    AgentVersionTool(
-                        agent_version_id=review_version.id,
-                        tool_id=link.tool_id,
-                        sort_order=link.sort_order,
-                    )
-                )
-        return review_version, rag_chunk_count
-
     async def run_version_tool(self, version: AgentVersion, tool, input_message: str, agent_name: str) -> dict:
         if is_contextual_tool_type(tool.tool_type):
             payload = contextual_tool_payload(tool, input_message)
@@ -930,8 +704,10 @@ class AgentService:
         if version is None:
             raise ApiError("not_found", "Agent version not found", status.HTTP_404_NOT_FOUND)
 
-        active_profile = await ModelProfileService(self.session).get_active_profile()
+        active_profile, pinned = (await release_models.resolve(self.session, [version.id]))[version.id]
         runtime_model = ModelProfileService.effective_config(version, active_profile)
+        if pinned:
+            runtime_model["model_override_reason"] = "release_profile"
         runtime_agent = self._runtime_agent_for_test(agent, version, runtime_model)
         tool_service = ToolService(self.session)
         requested_tool_ids = (
@@ -940,25 +716,35 @@ class AgentService:
         active_tools = await tool_service.load_active_tools(
             await tool_service.with_required_document_tool_ids(version, requested_tool_ids)
         )
-        tool_results = [
-            await self.run_version_tool(version, tool, input_message, agent.name)
-            for tool in active_tools
-        ]
-        prompt = "\n\n".join(
-            part
-            for part in [
-                PromptCompileService().compile(version, tools=active_tools),
-                "가능하면 결론과 근거를 함께 제시하세요.",
-                build_tool_context(tool_results),
-            ]
-            if part
-        )
+        prompt = PromptCompileService().compile(version, tools=active_tools)
+        tool_results = []
         try:
-            output = await get_llm_client(runtime_agent).generate(
-                system_prompt=prompt,
-                user_input=input_message,
-                agent_name=agent.name,
-            )
+            if active_tools:
+                from sqlalchemy.ext.asyncio import async_sessionmaker
+
+                from app.agent_runtime.worker_nodes import single_worker
+                from app.schemas.runtime import RuntimeTool
+
+                runtime_agent.update(document_settings(version))
+                runtime_agent["tools"] = [
+                    RuntimeTool.model_validate(tool, from_attributes=True).model_dump() for tool in active_tools
+                ]
+                runtime_agent["prompt_assets"] = [
+                    PromptFileService().read_prompt_asset(asset) for asset in version.prompt_assets
+                    if asset.usage_mode == "prompt_context"
+                ]
+                settings = await SystemSettingsService(self.session).get_runtime_settings()
+                result = await single_worker({
+                    "selected_agent_versions": [runtime_agent], "input_message": input_message,
+                    "runtime_settings": settings.model_dump(), "user_id": user.id,
+                    "document_session_factory": async_sessionmaker(self.session.bind, expire_on_commit=False),
+                })
+                output = result["final_answer"]
+                tool_results = result["worker_results"][0]["tool_results"]
+            else:
+                output = await get_llm_client(runtime_agent).generate(
+                    system_prompt=prompt, user_input=input_message, agent_name=agent.name,
+                )
         except Exception as exc:
             raise ApiError(
                 "agent_test_failed",
@@ -972,6 +758,15 @@ class AgentService:
             "compiled_prompt_preview": prompt[:1200],
             "tool_results": tool_results,
             "model_config": effective_model,
+            "tested_documents": [
+                {
+                    "file_name": a.file_name,
+                    "checksum": a.checksum,
+                    "usage_mode": a.usage_mode,
+                    "document_meta": a.document_meta,
+                }
+                for a in version.prompt_assets
+            ],
             "prompt_asset_count": len(version.prompt_assets),
             "tool_count": len(active_tools),
             "used_real_model": effective_model.get("model_provider") != "fake",
@@ -997,7 +792,7 @@ class AgentService:
     async def archive_agent(self, user: User, agent_id: str, request_id: str) -> Agent:
         agent = await self.require_agent_access(user, agent_id)
         version = max(agent.versions, key=lambda item: item.version_number) if agent.versions else None
-        before = self._agent_snapshot(agent, version)
+        before = agent_versions.agent_snapshot(agent, version)
         if agent.status == "published" and user.role != "admin":
             raise ApiError(
                 "forbidden",
@@ -1013,7 +808,7 @@ class AgentService:
             entity_type="agent",
             entity_id=agent.id,
             request_id=request_id,
-            metadata={"before": before, "after": self._agent_snapshot(agent, version), "changed_fields": ["status"]},
+            metadata={"before": before, "after": agent_versions.agent_snapshot(agent, version), "changed_fields": ["status"]},
         )
         await self.session.commit()
         return agent
@@ -1057,11 +852,12 @@ class AgentService:
         return normalized.strip()
 
     @staticmethod
-    def _require_asset_within_policy(version: AgentVersion, content: str, usage_mode: str, settings) -> None:
-        if len(version.prompt_assets) >= settings.max_prompt_assets_per_agent:
+    def _require_asset_within_policy(version: AgentVersion, content: str, usage_mode: str, settings, replacing=None) -> None:
+        others = [a for a in version.prompt_assets if a.id != replacing]
+        if len(others) >= settings.max_prompt_assets_per_agent:
             raise ApiError("asset_limit_exceeded", "Document count exceeds admin policy")
         if usage_mode == "rag":
-            rag_asset_count = sum(1 for item in version.prompt_assets if item.usage_mode == "rag")
+            rag_asset_count = sum(1 for item in others if item.usage_mode == "rag")
             if rag_asset_count >= settings.max_rag_assets_per_agent:
                 raise ApiError("rag_asset_limit_exceeded", "RAG document count exceeds admin policy")
         if len(content) > settings.max_prompt_asset_chars:
@@ -1111,47 +907,6 @@ class AgentService:
             "invalid_model_profile",
             "Agents must use an active model registered by an admin",
         )
-
-    @staticmethod
-    def _agent_snapshot(agent: Agent, version: AgentVersion | None, tool_ids: list[str] | None = None) -> dict:
-        tools = []
-        if tool_ids is not None:
-            tools = [{"tool_id": tool_id} for tool_id in tool_ids]
-        elif version is not None:
-            tool_links = version.__dict__.get("tool_links", [])
-            tools = [
-                {
-                    "tool_id": link.tool_id,
-                    "tool_name": link.tool.name if link.tool else "",
-                    "tool_version_number": link.tool.version_number if link.tool else None,
-                    "tool_status": link.tool.status if link.tool else "missing",
-                }
-                for link in tool_links
-            ]
-        return {
-            "id": agent.id,
-            "name": agent.name,
-            "short_description": agent.short_description,
-            "visibility": agent.visibility,
-            "status": agent.status,
-            "current_published_version_id": agent.current_published_version_id,
-            "version": None
-            if version is None
-            else {
-                "id": version.id,
-                "version_number": version.version_number,
-                "lifecycle_status": version.lifecycle_status,
-                "system_prompt_ref_id": version.system_prompt_ref_id,
-                "system_prompt_path": version.system_prompt_path,
-                "system_prompt_sha256": hashlib.sha256(version.system_prompt.encode()).hexdigest(),
-                "model_provider": version.model_provider,
-                "model_name": version.model_name,
-                "temperature": version.temperature,
-                "max_output_tokens": version.max_output_tokens,
-                "example_questions": version.example_questions,
-                "tools": tools,
-            },
-        }
 
     @staticmethod
     def _runtime_config_with_examples(runtime_config: dict | None, example_questions: list[str]) -> dict:

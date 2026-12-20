@@ -24,12 +24,12 @@ async def mock_login(
     request: Request,
     session: AsyncSession = Depends(get_session),
 ) -> AuthResponse:
-    if payload.role not in {"user", "admin"}:
-        raise ApiError("invalid_role", "Role must be user or admin")
+    if payload.role not in {"user", "operator", "admin"}:
+        raise ApiError("invalid_role", "Role must be user, operator or admin")
     if payload.email:
         email = payload.email.strip().lower()
     else:
-        email = "admin@example.com" if payload.role == "admin" else "user@example.com"
+        email = f"{payload.role}@example.com"
     user = await session.scalar(select(User).where(User.email == email))
     if user is None:
         raise ApiError("user_not_found", "Registered user was not found", status.HTTP_404_NOT_FOUND)

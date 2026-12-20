@@ -25,6 +25,7 @@ class AnthropicLLMClient:
         self.max_output_tokens = max_output_tokens
         self.anthropic_version = anthropic_version
         self.transport = transport
+        self.last_output_tokens: int | None = None  # provider-reported, when the stream includes usage
 
     async def generate(self, *, system_prompt: str, user_input: str, agent_name: str) -> str:
         chunks = [
@@ -65,6 +66,9 @@ class AnthropicLLMClient:
                     data = json.loads(line.removeprefix("data: ").strip())
                     if data.get("type") == "error":
                         raise RuntimeError(data.get("error", {}).get("message", "Anthropic stream error"))
+                    usage = data.get("usage")
+                    if isinstance(usage, dict) and isinstance(usage.get("output_tokens"), int):
+                        self.last_output_tokens = usage["output_tokens"]
                     delta = data.get("delta", {})
                     if data.get("type") == "content_block_delta" and delta.get("type") == "text_delta":
                         text = delta.get("text")

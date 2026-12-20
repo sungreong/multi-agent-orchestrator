@@ -1,3 +1,4 @@
+import { documentChanges } from "../DocumentReleaseReview";
 import { describe, expect, it } from "vitest";
 import type { Agent, AgentVersion, PromptAsset, ToolSummary } from "../../types/domain";
 import { buildAgentVersionDiff, resolvePreviousPublishVersion } from "./agentVersionDiff";
@@ -161,3 +162,26 @@ function makeTool(id: string, name: string, tool_type: string): ToolSummary {
     package_names: [],
   };
 }
+
+it("reports document changes outside the preview and distinguishes a usage change", () => {
+  const before = makeAsset("checksum-a", "policy.md", "첫 1200자");
+  const after = makeAsset("checksum-b", "policy.md", "첫 1200자");
+  const older = makeVersion({ id: "old", version_number: 1, prompt_assets: [before] });
+  const newer = makeVersion({ id: "new", version_number: 2, prompt_assets: [after] });
+  const diff = buildAgentVersionDiff(makeAgent([newer, older], older.id), newer, older);
+  expect(diff.files.some(f => f.path === "documents/rag/policy.md")).toBe(true);
+  expect(documentChanges([after], [before])).toEqual(["policy.md · 원문 수정"]);
+  expect(documentChanges([{ ...before, usage_mode: "prompt_context" }], [before])[0]).toContain("문서 검색 → 프롬프트 포함");
+  expect(documentChanges([], [before])).toEqual(["삭제 · policy.md"]);
+  expect(documentChanges([before], [before])).toEqual([]);
+});
+
+it("초안은 현재 배포본과 비교하고 검토본은 요청 당시 기준을 유지한다", () => {
+  const base = makeVersion({ id: "base", version_number: 1, lifecycle_status: "published" });
+  const live = makeVersion({ id: "live", version_number: 2, lifecycle_status: "published" });
+  const draft = makeVersion({ id: "draft", version_number: 3, lifecycle_status: "draft",
+    runtime_config_json: { previous_published_version_id: "base" } });
+  const agent = makeAgent([draft, live, base], live.id);
+  expect(resolvePreviousPublishVersion(agent, draft)?.id).toBe("live");
+  expect(resolvePreviousPublishVersion(agent, { ...draft, lifecycle_status: "pending_review" })?.id).toBe("base");
+});

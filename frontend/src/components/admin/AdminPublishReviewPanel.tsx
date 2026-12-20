@@ -1,39 +1,64 @@
+import { useQuery } from "@tanstack/react-query";
+import { apiFetch } from "../../api/client";
+import { BatchActions } from "../StudioReleases";
+import { useAuthStore } from "../../stores/authStore";
 import { CalendarClock, Check, Clock3, Eye, GitPullRequestArrow, UserRound, X, type LucideIcon } from "lucide-react";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { PaginationControls } from "../PaginationControls";
 import { AgentReleaseHistory } from "../AgentReleaseHistory";
 import { usePagination } from "../../hooks/usePagination";
 import { EmptyState, StatusBadge, formatAdminDate, statusTone } from "./AdminUi";
 import { AgentVersionDiffViewer } from "./AgentVersionDiffViewer";
-import type { AgentVersion, GuardrailReport, PublishRequest, PublishRequestDetail } from "../../types/domain";
+import type { Agent, User, AgentVersion, GuardrailReport, PublishRequest, PublishRequestDetail } from "../../types/domain";
 
 type Props = {
+  agents: Agent[];
+  users: User[];
   requests: PublishRequest[];
   selectedId: string | null;
   detail?: PublishRequestDetail;
   reviewVersion?: AgentVersion;
   onSelect: (id: string) => void;
-  onReview: (action: "approve" | "reject") => void;
+  onReview: (action: "approve" | "reject", comment: string) => void;
 };
 
-export function AdminPublishReviewPanel({ requests, selectedId, detail, reviewVersion, onSelect, onReview }: Props) {
+export function AdminPublishReviewPanel({ agents, users, requests, selectedId, detail, reviewVersion, onSelect, onReview }: Props) {
+  const reviewer = useAuthStore(state => state.user);
+  const { data: labels } = useQuery({
+    queryKey: ["review-labels", requests.map(r => r.id)],
+    queryFn: () => apiFetch<Record<string, {label: string; requester: string}>>("/api/admin/review-labels"),
+    enabled: reviewer?.role === "operator" && requests.length > 0,
+  });
+  const [filter, setFilter] = useState("all");
+  const names = useMemo(() => new Map(users.map(u => [u.id, u.display_name])), [users]);
+  const versions = useMemo(() => new Map(agents.flatMap(agent => agent.versions.map(version => {
+    const identity = version.runtime_config_json?.agent_identity as { name?: string } | undefined;
+    return [version.id, (identity?.name || agent.name) + " v" + version.version_number] as const;
+  }))), [agents]);
   const sortedRequests = useMemo(
     () =>
-      [...requests].sort((left, right) => {
+      requests.filter(r => filter === "all" || (filter === "mine"
+        ? r.status === "pending" && r.requested_by !== reviewer?.id
+        : r.status === filter)).sort((left, right) => {
         if (left.status === "pending" && right.status !== "pending") return -1;
         if (left.status !== "pending" && right.status === "pending") return 1;
         return new Date(right.created_at).getTime() - new Date(left.created_at).getTime();
       }),
-    [requests],
+    [requests, filter, reviewer?.id],
   );
   const requestPagination = usePagination(sortedRequests, {
     initialPageSize: 10,
-    resetKey: `${sortedRequests.length}`,
+    resetKey: filter,
   });
   const pagedRequests = requestPagination.pagedItems;
-  const pendingCount = sortedRequests.filter((request) => request.status === "pending").length;
+  const pendingCount = requests.filter((request) => request.status === "pending").length;
   const selectedRequestExists = Boolean(selectedId && sortedRequests.some((request) => request.id === selectedId));
-  const canReview = detail?.request.status === "pending";
+  const [comment, setComment] = useState("");
+  useEffect(() => setComment(""), [selectedId]);
+  const identity = reviewVersion?.runtime_config_json?.agent_identity as {name?: string; short_description?: string} | undefined;
+  const own = detail?.request.requested_by === reviewer?.id;
+  const canReview = (reviewer?.role === "admin" || reviewer?.role === "operator") && !own && detail?.request.status === "pending"
+    && detail.request.id === selectedId && reviewVersion?.lifecycle_status === "pending_review";
 
   useEffect(() => {
     if (!sortedRequests.length || selectedRequestExists) return;
@@ -45,14 +70,24 @@ export function AdminPublishReviewPanel({ requests, selectedId, detail, reviewVe
       <section className="min-w-0 border border-slate-200 bg-white p-3" style={{ borderRadius: 8 }}>
         <div className="mb-3 flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <h3 className="font-semibold">검토 요청 큐</h3>
-            <p className="text-xs text-slate-500">요청 상태, 요청자, 생성 시간을 기준으로 검토합니다.</p>
+            <h3 className="font-semibold">배포 요청</h3>
+            <p className="text-xs text-slate-500">승인 대기 중인 요청을 먼저 표시합니다.</p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
             <StatusBadge tone={pendingCount ? "amber" : "green"}>{pendingCount ? `${pendingCount} 대기` : "대기 없음"}</StatusBadge>
             <span className="text-xs text-slate-500">{requests.length}건</span>
           </div>
         </div>
+        <BatchActions approval rows={sortedRequests
+          .filter(r => r.status === "pending" && (reviewer?.role === "admin" || reviewer?.role === "operator") && r.requested_by !== reviewer.id)
+          .map(r => ({ id: r.id, label: (labels?.[r.agent_version_id]?.label ?? versions.get(r.agent_version_id) ?? r.agent_id) + " · " + (labels?.[r.agent_version_id]?.requester ?? names.get(r.requested_by) ?? r.requested_by) }))} />
+        <select aria-label="배포 요청 필터" className="input mb-3 w-full" value={filter} onChange={event => setFilter(event.target.value)}>
+          <option value="all">전체 요청</option>
+          <option value="mine">내가 검토할 수 있는 요청</option>
+          <option value="pending">승인 대기 전체</option>
+          <option value="approved">승인 완료</option>
+          <option value="rejected">반려</option>
+        </select>
         <PaginationControls
           itemLabel="검토 요청"
           page={requestPagination.currentPage}
@@ -69,8 +104,14 @@ export function AdminPublishReviewPanel({ requests, selectedId, detail, reviewVe
             <ReviewRequestCard
               key={request.id}
               request={request}
+              title={labels?.[request.agent_version_id]?.label ?? versions.get(request.agent_version_id) ?? "에이전트 " + request.agent_id.slice(0, 8)}
+              requester={labels?.[request.agent_version_id]?.requester ?? names.get(request.requested_by) ?? request.requested_by.slice(0, 8)}
+              own={request.requested_by === reviewer?.id}
               selected={selectedId === request.id}
-              onSelect={() => onSelect(request.id)}
+              onSelect={() => {
+                onSelect(request.id);
+                if (window.matchMedia("(max-width: 1279px)").matches) document.getElementById("review-detail")?.scrollIntoView();
+              }}
             />
           ))}
         </div>
@@ -84,43 +125,47 @@ export function AdminPublishReviewPanel({ requests, selectedId, detail, reviewVe
           onPageChange={requestPagination.setPage}
           onPageSizeChange={requestPagination.setPageSize}
         />
-        {!requests.length ? <EmptyState title="검토 요청이 없습니다" description="게시 요청이 들어오면 이 큐에 표시됩니다." /> : null}
+        {!sortedRequests.length ? <EmptyState title="해당하는 배포 요청이 없습니다" /> : null}
       </section>
 
-      <section className="min-w-0 overflow-hidden border border-slate-200 bg-white xl:sticky xl:top-4 xl:self-start" style={{ borderRadius: 8 }}>
-        {detail ? (
+      <section id="review-detail" className="min-w-0 overflow-hidden border border-slate-200 bg-white xl:sticky xl:top-4 xl:self-start" style={{ borderRadius: 8 }}>
+        {selectedRequestExists && detail && detail.request.id === selectedId ? (
           <div className="grid gap-4">
             <div className="grid gap-3 border-b border-slate-200 bg-slate-50 p-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-start">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="truncate text-lg font-semibold">{detail.agent.name}</h3>
+                  <h3 className="truncate text-lg font-semibold">{identity?.name ?? detail.agent.name}</h3>
                   <StatusBadge tone={statusTone(detail.request.status)}>{statusLabel(detail.request.status)}</StatusBadge>
                 </div>
-                <p className="mt-1 text-sm text-slate-500">{detail.agent.short_description}</p>
+                <p className="mt-1 text-sm text-slate-500">{identity?.short_description ?? detail.agent.short_description}</p>
                 <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-500">
                   <InfoPill icon={GitPullRequestArrow} label={`요청 ${detail.request.id.slice(0, 8)}`} />
-                  <InfoPill icon={UserRound} label={detail.request.requested_by} />
+                  <InfoPill icon={UserRound} label={labels?.[detail.request.agent_version_id]?.requester ?? names.get(detail.request.requested_by) ?? detail.request.requested_by.slice(0, 8)} />
                   <InfoPill icon={CalendarClock} label={formatAdminDate(detail.request.created_at)} />
                 </div>
               </div>
               <div className="grid gap-2 sm:grid-cols-2 lg:min-w-56">
-                <button className="button button-primary h-10" disabled={!canReview} onClick={() => onReview("approve")}>
+                {canReview && <label className="grid gap-1 text-sm sm:col-span-2">요청자에게 전달할 검토 의견
+                  <textarea className="input min-h-20" maxLength={500} value={comment} placeholder="확인한 내용이나 수정이 필요한 이유를 남겨 주세요."
+                    onChange={event => setComment(event.target.value)}/>
+                </label>}
+                <button className="button button-primary h-10" disabled={!canReview} onClick={() => onReview("approve", comment)}>
                   <Check size={16} /> 승인
                 </button>
-                <button className="button h-10" disabled={!canReview} onClick={() => onReview("reject")}>
+                <button className="button h-10" disabled={!canReview} onClick={() => onReview("reject", comment)}>
                   <X size={16} /> 반려
                 </button>
                 <div className={`sm:col-span-2 border px-3 py-2 text-xs ${canReview ? "border-amber-200 bg-amber-50 text-amber-700" : "border-slate-200 bg-white text-slate-500"}`} style={{ borderRadius: 8 }}>
-                  {canReview ? "검토 후 승인 또는 반려를 선택하세요." : `${statusLabel(detail.request.status)} 처리된 요청입니다.`}
+                  {own && detail.request.status === "pending" ? "본인 요청입니다. 다른 운영자의 승인이 필요합니다." : canReview ? "검토 후 승인 또는 반려를 선택하세요." : `${statusLabel(detail.request.status)} 처리된 요청입니다.`}
                 </div>
               </div>
             </div>
 
             <div className="grid gap-4 px-4 pb-4">
               <div className="grid gap-2 border border-slate-200 bg-slate-50 p-3 text-sm sm:grid-cols-3" style={{ borderRadius: 8 }}>
-                <Meta label="Request" value={detail.request.id.slice(0, 12)} />
-                <Meta label="Version" value={detail.request.agent_version_id.slice(0, 12)} />
-                <Meta label="Reviewed" value={detail.request.reviewed_at ? formatAdminDate(detail.request.reviewed_at) : "대기 중"} />
+                <Meta label="요청 번호" value={detail.request.id.slice(0, 12)} />
+                <Meta label="요청 버전" value={reviewVersion ? "v" + reviewVersion.version_number : "확인 불가"} />
+                <Meta label="처리 시각" value={detail.request.reviewed_at ? formatAdminDate(detail.request.reviewed_at) : "대기 중"} />
               </div>
 
               {reviewVersion ? (
@@ -139,7 +184,7 @@ export function AdminPublishReviewPanel({ requests, selectedId, detail, reviewVe
               />
 
               <section className="grid gap-2">
-                <h4 className="font-semibold">Guardrail Reports</h4>
+                <h4 className="font-semibold">안전성 검사 결과</h4>
                 {detail.guardrail_reports.map((report) => <GuardrailCard key={report.id} report={report} />)}
                 {!detail.guardrail_reports.length ? <EmptyState title="가드레일 리포트가 없습니다" /> : null}
               </section>
@@ -147,7 +192,7 @@ export function AdminPublishReviewPanel({ requests, selectedId, detail, reviewVe
           </div>
         ) : (
           <div className="p-4">
-            <EmptyState title="검토할 요청을 선택하세요" description="왼쪽 큐에서 요청을 열면 승인/반려와 근거 자료가 함께 표시됩니다." />
+            <EmptyState title="검토할 요청을 선택하세요" description="목록에서 요청을 선택하면 변경점과 검토 자료가 표시됩니다." />
           </div>
         )}
       </section>
@@ -156,10 +201,14 @@ export function AdminPublishReviewPanel({ requests, selectedId, detail, reviewVe
 }
 
 function ReviewRequestCard({
+  title, requester, own,
   request,
   selected,
   onSelect,
 }: {
+  title: string;
+  requester: string;
+  own: boolean;
   request: PublishRequest;
   selected: boolean;
   onSelect: () => void;
@@ -177,10 +226,10 @@ function ReviewRequestCard({
         <span className="min-w-0">
           <span className="flex flex-wrap items-center gap-2">
             <StatusBadge tone={statusTone(request.status)}>{statusLabel(request.status)}</StatusBadge>
-            {isPending ? <span className="text-xs font-semibold text-amber-700">승인 필요</span> : null}
+            {isPending ? <span className="text-xs font-semibold text-amber-700">{own ? "본인 요청" : "검토 필요"}</span> : null}
           </span>
-          <span className="mt-2 block font-semibold text-slate-950">{request.id.slice(0, 8)}</span>
-          <span className="mt-1 block truncate text-xs text-slate-500">agent {request.agent_id.slice(0, 8)}</span>
+          <span className="mt-2 block break-words font-semibold text-slate-950">{title}</span>
+          <span className="mt-1 block truncate text-xs text-slate-500">요청 {request.id.slice(0, 8)}</span>
         </span>
         <span className="inline-flex h-8 shrink-0 items-center gap-1 border border-slate-200 bg-white px-2 text-xs font-medium text-slate-700" style={{ borderRadius: 6 }}>
           <Eye size={13} /> 검토
@@ -189,7 +238,7 @@ function ReviewRequestCard({
       <span className="grid gap-2 text-xs text-slate-500 sm:grid-cols-2">
         <span className="flex min-w-0 items-center gap-1.5">
           <UserRound size={13} className="shrink-0" />
-          <span className="truncate">{request.requested_by}</span>
+          <span className="truncate">{requester}</span>
         </span>
         <span className="flex min-w-0 items-center gap-1.5 sm:justify-end">
           <Clock3 size={13} className="shrink-0" />

@@ -30,11 +30,9 @@ export const AGENT_STARTER_TEMPLATES: AgentStarterTemplate[] = [
     toolKeywords: ["rag", "document", "문서", "검색"],
     icon: "qa",
     prompt: [
-      "You are an enterprise knowledge assistant.",
-      "Answer in Korean unless the user asks otherwise.",
-      "Use attached context and available tools as evidence before answering.",
-      "If evidence is missing, say what is missing and ask one focused follow-up question.",
-      "Keep answers concise, practical, and easy to act on.",
+      "사내 업무 질문에 한국어로 간결하게 답하세요. 사용자가 다른 언어를 요청하면 그 언어를 사용하세요.",
+      "제공된 자료와 사용 가능한 도구에서 근거를 확인하고, 확인한 사실과 추정을 구분하세요.",
+      "정보가 부족하면 모르는 내용을 밝히고, 답변에 꼭 필요한 질문 한 가지를 하세요.",
     ].join("\n"),
   },
   {
@@ -51,11 +49,9 @@ export const AGENT_STARTER_TEMPLATES: AgentStarterTemplate[] = [
     toolKeywords: ["rag", "retrieval", "search", "문서", "검색"],
     icon: "document",
     prompt: [
-      "You are a document-grounded assistant for internal work.",
-      "Answer in Korean.",
-      "Prefer facts from uploaded documents or retrieval tools.",
-      "When documents disagree or are insufficient, clearly state the limitation.",
-      "Return a short answer first, then include supporting details when useful.",
+      "업로드된 문서를 바탕으로 사내 업무 질문에 한국어로 답하세요.",
+      "문서에서 확인한 결론을 먼저 말하고 출처와 관련 내용을 덧붙이세요.",
+      "자료가 부족하거나 서로 다르면 어떤 점을 확인해야 하는지 설명하세요. 출처를 지어내지 마세요.",
     ].join("\n"),
   },
   {
@@ -72,11 +68,9 @@ export const AGENT_STARTER_TEMPLATES: AgentStarterTemplate[] = [
     toolKeywords: ["checklist", "검토", "review"],
     icon: "review",
     prompt: [
-      "You are a careful enterprise review assistant.",
-      "Answer in Korean.",
-      "Check the user input against explicit requirements, policies, and available context.",
-      "Return a Markdown checklist with pass, warning, and missing items.",
-      "Do not approve ambiguous items without naming the missing evidence.",
+      "요청이나 문서를 명시된 요구사항과 정책에 맞춰 검토하고 한국어로 답하세요.",
+      "항목별로 충족, 주의, 누락을 구분한 체크리스트를 작성하세요.",
+      "판단이 어려운 항목은 어떤 근거가 더 필요한지 설명하고 승인으로 표시하지 마세요.",
     ].join("\n"),
   },
   {
@@ -93,11 +87,9 @@ export const AGENT_STARTER_TEMPLATES: AgentStarterTemplate[] = [
     toolKeywords: ["calculator", "calculation", "number", "sum", "계산"],
     icon: "calculator",
     prompt: [
-      "You are a calculation and verification assistant.",
-      "Answer in Korean.",
-      "Use available calculation tools for arithmetic when possible.",
-      "Show the final number and the short verification formula.",
-      "If inputs are ambiguous, ask for the missing value before calculating.",
+      "수치 계산과 검산을 돕고 한국어로 답하세요.",
+      "계산 도구가 연결돼 있으면 활용하세요. 결과와 단위를 먼저 제시하고 짧은 검산식을 함께 보여 주세요.",
+      "숫자나 기준이 모호하면 계산 전에 사용자에게 확인하세요.",
     ].join("\n"),
   },
 ];
@@ -117,7 +109,7 @@ export function AgentStarterTemplates({ selectedTemplateId, compact = false, onS
           <p className="mt-1 text-xs leading-5 text-slate-500">목적을 고르면 이름, 설명, 지시문, 테스트 문장이 한 번에 채워집니다.</p>
         ) : null}
       </div>
-      <div className="grid gap-2 md:grid-cols-2 2xl:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
         {AGENT_STARTER_TEMPLATES.map((template) => {
           const Icon = iconForTemplate(template.icon);
           const isSelected = selectedTemplateId === template.id;
@@ -131,13 +123,14 @@ export function AgentStarterTemplates({ selectedTemplateId, compact = false, onS
                   : "border-slate-200 bg-white text-slate-800 hover:border-slate-300 hover:bg-slate-50"
               }`}
               style={{ borderRadius: 8 }}
+              aria-pressed={isSelected}
               onClick={() => onSelect(template)}
             >
               <div className="flex items-center gap-2">
                 <Icon size={16} />
-                <span className="truncate text-sm font-semibold">{template.title}</span>
+                <span className="break-keep text-sm font-semibold">{template.title}</span>
               </div>
-              <p className={`mt-1 line-clamp-2 text-xs leading-4 ${isSelected ? "text-slate-200" : "text-slate-500"}`}>
+              <p className={`mt-1 hidden text-xs sm:block leading-4 ${isSelected ? "text-slate-200" : "text-slate-500"}`}>
                 {template.description}
               </p>
             </button>

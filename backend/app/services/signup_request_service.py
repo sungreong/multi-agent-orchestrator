@@ -216,7 +216,7 @@ class SignupRequestService:
 
     def _validate_role(self, role: str) -> None:
         if role not in VALID_ROLES:
-            raise ApiError("invalid_role", "Role must be user or admin")
+            raise ApiError("invalid_role", "Role must be user, operator or admin")
 
     def _validate_status(self, status_value: str) -> None:
         if status_value not in VALID_SIGNUP_STATUSES:

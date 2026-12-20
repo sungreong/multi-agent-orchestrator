@@ -5,19 +5,10 @@ export type AgentRegistrationMode = "user" | "developer";
 
 type ModeToggleProps = {
   mode: AgentRegistrationMode;
-  canUseDeveloperMode: boolean;
   onChange: (mode: AgentRegistrationMode) => void;
 };
 
-export function AgentModeToggle({ mode, canUseDeveloperMode, onChange }: ModeToggleProps) {
-  if (!canUseDeveloperMode) {
-    return (
-      <span className="inline-flex h-9 items-center gap-2 border border-slate-200 bg-slate-50 px-3 text-sm font-medium text-slate-600" style={{ borderRadius: 8 }}>
-        <UserRound size={15} /> 심플 작성
-      </span>
-    );
-  }
-
+export function AgentModeToggle({ mode, onChange }: ModeToggleProps) {
   return (
     <div className="inline-flex h-9 border border-slate-200 bg-slate-50 p-1" style={{ borderRadius: 8 }}>
       <ModeButton active={mode === "user"} icon={<UserRound size={14} />} label="심플 작성" onClick={() => onChange("user")} />
@@ -79,7 +70,7 @@ export function ModelSummaryCard({
         <div className="inline-flex items-center gap-2 font-semibold text-slate-900">
           <SlidersHorizontal size={15} /> 운영 모델
         </div>
-        {!compact ? <span className="text-xs text-slate-500">상세 값은 개발자 모드에서 조정</span> : null}
+        {!compact ? <span className="text-xs text-slate-500">심화 설계에서 상세 설정</span> : null}
       </div>
       <div className={`${compact ? "mt-1.5" : "mt-2"} grid gap-2 text-sm sm:grid-cols-2`}>
         <ModelMeta label="Provider" value={provider || "-"} />
@@ -95,6 +86,7 @@ function ModeButton({ active, icon, label, onClick }: { active: boolean; icon: R
   return (
     <button
       type="button"
+      aria-pressed={active}
       className={`inline-flex h-7 items-center gap-1.5 px-2 text-xs font-medium ${
         active ? "bg-white text-slate-950 shadow-sm" : "text-slate-500 hover:text-slate-950"
       }`}
@@ -119,9 +111,9 @@ function ModelMeta({ label, value }: { label: string; value: string }) {
 const userSteps = [
   { label: "목적", detail: "한 문장 목표와 노출 설명만 먼저 정합니다.", icon: UserRound },
   { label: "지시문", detail: "답변 기준과 모를 때의 행동만 적습니다.", icon: BookOpen },
-  { label: "문서", detail: "참고할 파일이나 지식 문서를 붙입니다.", icon: Database },
-  { label: "기능", detail: "계산, 검색, 체크리스트 같은 툴을 고릅니다.", icon: Wrench },
-  { label: "테스트", detail: "샘플 질문으로 바로 실행 가능성을 봅니다.", icon: Send },
+  { label: "예시 질문", detail: "자주 받을 질문을 한 개 이상 적습니다.", icon: BookOpen },
+  { label: "초안 저장", detail: "저장한 뒤 필요한 경우 문서나 도구를 연결합니다.", icon: Database },
+  { label: "테스트", detail: "질문을 확인하고 테스트 실행을 누릅니다.", icon: Send },
 ];
 
 const developerSteps = [

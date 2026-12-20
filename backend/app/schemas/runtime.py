@@ -46,6 +46,9 @@ class RuntimeAgentVersion(BaseModel):
     model_override_applied: bool = False
     model_override_reason: str = "no_active_profile"
     prompt_assets: list[str] = []
+    search_mode: str = "auto"
+    document_revision: str = ""
+    has_rag_documents: bool | None = None
     tools: list[RuntimeTool] = []
 
 

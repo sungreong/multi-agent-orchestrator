@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import contains_eager, load_only, selectinload
 
 from app.models.agent import Agent, AgentVersion, PublishRequest
 from app.models.tool import AgentVersionTool
@@ -56,18 +56,31 @@ class AgentRepository:
         return list((await self.session.scalars(stmt)).unique().all())
 
     async def list_published(self) -> list[Agent]:
+        return [version.agent for version in await self.list_published_versions()]
+
+    async def list_published_versions(self, agent_id: str | None = None) -> list[AgentVersion]:
         stmt = (
-            select(Agent)
-            .where(Agent.visibility == "official", Agent.status == "published")
-            .order_by(Agent.updated_at.desc())
-            .options(
-                selectinload(Agent.versions),
-                selectinload(Agent.versions)
-                .selectinload(AgentVersion.tool_links)
-                .selectinload(AgentVersionTool.tool),
+            select(AgentVersion)
+            .join(AgentVersion.agent)
+            .where(
+                Agent.visibility == "official",
+                Agent.status == "published",
+                Agent.current_published_version_id == AgentVersion.id,
+                AgentVersion.lifecycle_status == "published",
             )
+            .options(
+                contains_eager(AgentVersion.agent),
+                load_only(
+                    AgentVersion.id, AgentVersion.agent_id, AgentVersion.version_number,
+                    AgentVersion.lifecycle_status, AgentVersion.model_name, AgentVersion.updated_at,
+                    AgentVersion.runtime_config_json,
+                ),
+            )
+            .order_by(Agent.updated_at.desc())
         )
-        return list((await self.session.scalars(stmt)).unique().all())
+        if agent_id is not None:
+            stmt = stmt.where(Agent.id == agent_id)
+        return list((await self.session.scalars(stmt)).all())
 
     async def get_version(self, version_id: str) -> AgentVersion | None:
         stmt = (

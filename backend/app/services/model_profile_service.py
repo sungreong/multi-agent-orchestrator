@@ -133,9 +133,21 @@ class ModelProfileService:
             updates["model_type"] = self._normalize_model_type(updates["model_type"])
         if "provider" in updates:
             updates["provider"] = self._normalize_provider(updates["provider"])
+        if any(k in updates and updates[k] is None for k in (
+            "name", "model_name", "base_url", "api_key_env_name", "api_key_value", "status"
+        )):
+            raise ApiError("invalid_model_profile", "필수 설정값을 확인하세요.")
+        if updates.get("api_key_env_name") and "api_key_value" not in updates:
+            updates["api_key_value"] = ""
         validation_values = {**before, **updates}
         if "api_key_value" not in updates:
+            if profile.api_key_value:
+                self._check_key_target(profile, validation_values)
             validation_values["api_key_value"] = profile.api_key_value
+        if validation_values["model_type"] != profile.model_type or validation_values["status"] != "active":
+            await self._protect_usage(profile)
+        elif any(validation_values[k] != before[k] for k in ("provider", "model_name")):
+            await self._protect_usage(profile, pinned_only=True)
         self._validate_values(validation_values)
         for field, value in updates.items():
             setattr(profile, field, value)
@@ -182,6 +194,7 @@ class ModelProfileService:
         self._require_admin(admin)
         profile = await self._get_profile(profile_id)
         before = self.snapshot(profile)
+        await self._protect_usage(profile)
         profile.status = "deleted"
         profile.is_active = False
         profile.updated_by_user_id = admin.id
@@ -203,10 +216,11 @@ class ModelProfileService:
         values = payload.model_dump()
         profile_id = values.pop("profile_id", None)
         input_message = values.pop("input_message")
-        existing = await self._get_profile(profile_id) if profile_id else None
+        existing = await self._get_profile(profile_id, lock=False) if profile_id else None
         values["model_type"] = self._normalize_model_type(values.get("model_type", "chat"))
         values["provider"] = self._normalize_provider(values["provider"])
-        if existing and not values.get("api_key_value"):
+        if existing and existing.api_key_value and "api_key_value" not in payload.model_fields_set and not values.get("api_key_env_name"):
+            self._check_key_target(existing, values)
             values["api_key_value"] = existing.api_key_value
         self._validate_values(values)
         credential_source = self._credential_source(values)
@@ -218,7 +232,7 @@ class ModelProfileService:
                 "model_name": values["model_name"],
                 "credential_source": credential_source,
                 "elapsed_ms": self._elapsed_ms(started),
-                "output": "Embedding 프로필은 저장 전 설정 검증까지 완료했습니다. 실제 임베딩 호출은 문서 인덱싱 단계에서 확인됩니다.",
+                "output": "설정 검증을 완료했습니다. 현재 문서 검색은 로컬에서 벡터를 생성하며 외부 임베딩 API를 호출하지 않습니다.",
                 "error": "",
             }
         runtime_agent = self._runtime_agent_for_test(values, profile_id)
@@ -250,7 +264,9 @@ class ModelProfileService:
                 "credential_source": credential_source,
                 "elapsed_ms": self._elapsed_ms(started),
                 "output": "",
-                "error": str(exc) or exc.__class__.__name__,
+                "error": ("30초 안에 응답이 없습니다. 서버 상태와 주소를 확인하세요."
+                          if isinstance(exc, TimeoutError) else
+                          "호출에 실패했습니다. 모델 이름, 서버 주소와 인증 설정을 확인하세요."),
             }
 
     @staticmethod
@@ -359,8 +375,24 @@ class ModelProfileService:
         )
         profile.is_active = True
 
-    async def _get_profile(self, profile_id: str) -> ModelProfile:
-        profile = await self.session.get(ModelProfile, profile_id)
+    @staticmethod
+    def _check_key_target(profile: ModelProfile, values: dict[str, Any]) -> None:
+        if profile.provider != values["provider"] or profile.base_url.rstrip("/") != values["base_url"].rstrip("/"):
+            raise ApiError("credential_target_changed", "제공사나 서버 주소를 바꾸면 키를 다시 입력하거나 환경변수를 선택하세요.")
+
+    async def _protect_usage(self, profile: ModelProfile, *, pinned_only: bool = False) -> None:
+        from app.services.release_models import current_pins
+
+        if profile.is_active and not pinned_only:
+            raise ApiError("default_model", "먼저 같은 유형의 다른 프로필을 기본으로 지정하세요.", 409)
+        if profile.model_type == "chat":
+            pins = await current_pins(self.session)
+            count = sum(pin.get("profile_id") == profile.id for pin in pins.values())
+            if count:
+                raise ApiError("pinned_model", f"배포 버전 {count}개에 고정되어 있습니다. 먼저 고정을 변경하거나 해제하세요.", 409)
+
+    async def _get_profile(self, profile_id: str, *, lock: bool = True) -> ModelProfile:
+        profile = await self.session.get(ModelProfile, profile_id, with_for_update=lock, populate_existing=True)
         if profile is None or profile.status == "deleted":
             raise ApiError("not_found", "Model profile not found", status.HTTP_404_NOT_FOUND)
         return profile
@@ -372,6 +404,8 @@ class ModelProfileService:
         base_url = str(values.get("base_url") or "")
         api_key_env_name = str(values.get("api_key_env_name") or "")
         api_key_value = str(values.get("api_key_value") or "")
+        if any(len(str(values.get(k) or "").strip()) < n for k, n in (("name", 2), ("model_name", 1))):
+            raise ApiError("invalid_model_profile", "프로필 이름은 두 글자 이상, 모델 이름은 한 글자 이상 입력하세요.")
         if provider in {"openai-compatible", "vllm"} and not base_url:
             raise ApiError("invalid_model_profile", "OpenAI-compatible and vLLM profiles require base_url")
         chunk_chars = values.get("rag_chunk_chars")

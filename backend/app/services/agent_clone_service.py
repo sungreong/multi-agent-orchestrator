@@ -13,6 +13,7 @@ from app.repositories.agent_repository import AgentRepository
 from app.schemas.agent import AgentCloneRequest, AgentDraftFromVersionRequest
 from app.services.audit_service import write_audit
 from app.services.builtin_tools import CONTEXTUAL_TOOL_TYPES
+from app.services.document_revisions import original_text
 from app.services.prompt_file_service import PromptFileService
 from app.services.rag_service import RagIndexService
 
@@ -290,7 +291,7 @@ class AgentCloneService:
         rag_index = RagIndexService(self.session)
         rag_chunk_count = 0
         for asset in sorted(source_version.prompt_assets, key=lambda item: item.sort_order):
-            content = files.read_prompt_asset(asset)
+            content = original_text(asset)
             content_ref_id, content_path, content_preview = files.write_text(
                 "prompt_assets",
                 content,
@@ -305,6 +306,7 @@ class AgentCloneService:
                 content_text=content_preview,
                 content_ref_id=content_ref_id,
                 content_path=content_path,
+                document_meta=dict(asset.document_meta or {}),
                 checksum=hashlib.sha256(content.encode()).hexdigest(),
                 file_size=len(content.encode()),
                 sort_order=asset.sort_order,

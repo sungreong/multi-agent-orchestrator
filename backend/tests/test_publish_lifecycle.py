@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from release_fixtures import approve_pending, approved_agent
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from starlette.requests import Request
@@ -163,7 +164,7 @@ async def test_repeated_publish_tracks_release_history_on_same_agent(session) ->
 @pytest.mark.asyncio
 async def test_official_agent_creation_also_creates_management_draft(session) -> None:
     _user, admin = await make_users(session)
-    agent = await PublishService(session).create_official_agent(
+    agent = await approved_agent(session,
         admin,
         AgentCreate(
             name="공식 초안 동기화 테스트",
@@ -192,7 +193,7 @@ async def test_official_agent_creation_also_creates_management_draft(session) ->
 @pytest.mark.asyncio
 async def test_disabled_official_agent_is_removed_from_chat_resolution(session) -> None:
     _user, admin = await make_users(session)
-    agent = await PublishService(session).create_official_agent(
+    agent = await approved_agent(session,
         admin,
         AgentCreate(
             name="비활성화 테스트",
@@ -226,7 +227,7 @@ async def test_disabled_official_agent_is_removed_from_chat_resolution(session) 
 @pytest.mark.asyncio
 async def test_disabled_official_agent_can_be_reactivated_for_hub(session) -> None:
     _user, admin = await make_users(session)
-    agent = await PublishService(session).create_official_agent(
+    agent = await approved_agent(session,
         admin,
         AgentCreate(
             name="재개 테스트",
@@ -241,12 +242,16 @@ async def test_disabled_official_agent_can_be_reactivated_for_hub(session) -> No
 
     await PublishService(session).disable_agent(admin, agent.id, "req-disable")
     reactivated = await PublishService(session).reactivate_agent(admin, agent.id, "req-reactivate")
+    assert reactivated.current_published_version_id is None
+    assert not await AgentRepository(session).list_published()
+    await approve_pending(session, reactivated)
     version = await AgentRepository(session).get_version(version_id)
 
     assert reactivated.status == "published"
     assert reactivated.visibility == "official"
-    assert reactivated.current_published_version_id == version_id
-    assert version.lifecycle_status == "published"
+    assert reactivated.current_published_version_id != version_id
+    assert version.lifecycle_status == "disabled"
+    version_id = reactivated.current_published_version_id
     assert [item.id for item in await AgentRepository(session).list_published()] == [agent.id]
     assert await RunService(session).resolve_published_version_ids([agent.id], []) == [version_id]
 
@@ -254,7 +259,7 @@ async def test_disabled_official_agent_can_be_reactivated_for_hub(session) -> No
 @pytest.mark.asyncio
 async def test_disable_official_agent_route_returns_serializable_agent(session) -> None:
     _user, admin = await make_users(session)
-    agent = await PublishService(session).create_official_agent(
+    agent = await approved_agent(session,
         admin,
         AgentCreate(
             name="비활성화 응답 테스트",
@@ -282,7 +287,7 @@ async def test_disable_official_agent_route_returns_serializable_agent(session) 
 @pytest.mark.asyncio
 async def test_reactivate_official_agent_route_returns_serializable_agent(session) -> None:
     _user, admin = await make_users(session)
-    agent = await PublishService(session).create_official_agent(
+    agent = await approved_agent(session,
         admin,
         AgentCreate(
             name="재활성화 응답 테스트",
@@ -299,8 +304,8 @@ async def test_reactivate_official_agent_route_returns_serializable_agent(sessio
     reactivated = await reactivate_admin_agent_route(agent.id, request, session, admin)
     read_model = AgentRead.model_validate(reactivated)
 
-    assert read_model.status == "published"
-    assert read_model.current_published_version_id is not None
+    assert read_model.current_published_version_id is None
+    assert any(v.lifecycle_status == "pending_review" for v in read_model.versions)
 
 
 @pytest.mark.asyncio
@@ -332,3 +337,67 @@ async def test_author_can_cancel_pending_publish_request_and_remove_review_versi
 
     next_request = await AgentService(session).create_publish_request(user, agent.id, "req-publish-again")
     assert next_request.agent_version_id != review_version_id
+
+
+@pytest.mark.asyncio
+async def test_batch_approval_personal_history_and_model_pin(session):
+    from app.api.routes.agents import my_publish_requests
+    from app.core.errors import ApiError
+    from app.schemas.model_profile import ModelProfileCreate, ModelProfileUpdate
+    from app.services import release_models
+    from app.services.model_profile_service import ModelProfileService
+
+    user, admin = await make_users(session)
+    service = AgentService(session)
+    requests = []
+    for name in ("Finance", "Operations"):
+        agent = await service.create_agent(user, AgentCreate(
+            name=name, short_description="batch release", long_description="batch release",
+            system_prompt="Answer user questions accurately.",
+        ), "create")
+        requests.append(await service.create_publish_request(user, agent.id, "submit"))
+    ids = [r.id for r in requests]
+    versions = [r.agent_version_id for r in requests]
+    publisher = PublishService(session)
+    with pytest.raises(ApiError):
+        await publisher.approve_many(admin, [ids[0], "zzz-missing"], "review", "batch")
+    await session.refresh(user)
+    await session.refresh(admin)
+    assert [r.status for r in await my_publish_requests(session, user)] == ["pending", "pending"]
+    await publisher.approve_many(admin, ids, "checked", "batch")
+    assert not await my_publish_requests(session, admin)
+    assert [(r.status, r.review_comment) for r in await my_publish_requests(session, user)] == [
+        ("approved", "checked"), ("approved", "checked")
+    ]
+    profiles = ModelProfileService(session)
+    for name in ("old", "new"):
+        await profiles.create_profile(admin, ModelProfileCreate(
+            name=name, provider="openai", model_name=name, api_key_env_name="OPENAI_API_KEY", is_active=True
+        ), "profile")
+    old = next(p for p in await profiles.list_profiles() if p.model_name == "old")
+    key, other = versions
+    change = release_models.Change(versions={key: None}, profile_id=old.id, provider="openai", model_name="old")
+    await release_models.change(session, admin, change, "pin")
+    result = await release_models.resolve(session, versions)
+    assert result[key] == (old, True)
+    from app.api.routes.runs import build_runtime_payload
+
+    run = await RunService(session).create_run(user, None, "hello", [key], "single_agent", "pin-run")
+    runtime = await build_runtime_payload(session, run, [key])
+    assert runtime.selected_agent_versions[0].effective_model_name == "old"
+    assert result[other][0].model_name == "new"
+    with pytest.raises(ApiError):
+        await release_models.change(session, admin, change, "stale")
+    for update in (ModelProfileUpdate(status="inactive"), ModelProfileUpdate(model_name="replacement")):
+        with pytest.raises(ApiError, match="고정"):
+            await profiles.update_profile(admin, old.id, update, "blocked")
+    with pytest.raises(ApiError, match="고정"):
+        await profiles.delete_profile(admin, old.id, "blocked")
+    old.status = "inactive"
+    await session.commit()
+    with pytest.raises(ApiError):
+        await release_models.resolve(session, versions)
+    revision = (await release_models.current_pins(session))[key]["revision"]
+    reset = release_models.Change(versions={key: revision}, profile_id=None)
+    await release_models.change(session, admin, reset, "reset")
+    assert (await release_models.resolve(session, versions))[key][0].model_name == "new"

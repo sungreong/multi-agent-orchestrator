@@ -11,7 +11,7 @@ describe("ChatMessageRow", () => {
       />,
     );
 
-    expect(html).toContain("복사");
+    expect(html).toContain('aria-label="답변 복사"');
     expect(html).toContain("답변입니다.");
     expect(html).toContain("chat-message-bubble");
     expect(html).not.toContain("markdown-viewer-preserve-breaks");
@@ -54,5 +54,30 @@ describe("ChatMessageRow", () => {
 
     expect(html).toContain("markdown-viewer-preserve-breaks");
     expect(html).toContain(content);
+  });
+
+  it("offers comparison and retry without feedback for interrupted answers", () => {
+    const html = renderToStaticMarkup(
+      <ChatMessageRow
+        message={{ role: "assistant", content: "실행 취소", run_id: "run-2", failed: true }}
+        onOpenReferences={() => undefined}
+        onRetryAgent={() => true}
+      />,
+    );
+    expect(html).toContain("답변 비교");
+    expect(html).toContain("이슈 신고");
+    expect(html).not.toContain("답변 평가");
+  });
+
+  it("offers feedback and comparison for completed answers", () => {
+    const html = renderToStaticMarkup(
+      <ChatMessageRow
+        message={{ role: "assistant", content: "결과", run_id: "run-3" }}
+        onOpenReferences={() => undefined}
+        onRetryAgent={() => true}
+      />,
+    );
+    expect(html).toContain("답변 비교");
+    expect(html).toContain('aria-label="답변 평가"');
   });
 });

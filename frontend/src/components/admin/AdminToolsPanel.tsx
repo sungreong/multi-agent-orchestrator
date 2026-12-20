@@ -1,5 +1,6 @@
 import { ChevronDown, ChevronRight, Code2, ExternalLink, FileCode2, Package, Play, Plus, Save, Trash2, Wand2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { ToolHistory } from "./ToolHistory";
 import { AdminMetric, EmptyState, Field, StatusBadge, statusTone } from "./AdminUi";
 import { CodeEditBox } from "./CodeEditBox";
 import {
@@ -213,7 +214,7 @@ export function AdminToolsPanel({
       tools.filter((tool) => {
         if (!normalizedQuery) return true;
         const testCaseTokens = (tool.test_cases_json ?? []).flatMap((testCase) => [testCase.name, testCase.input_message]);
-        return [tool.name, tool.description, tool.tool_type, tool.execution_strategy, tool.group_name, ...(tool.package_names ?? []), ...testCaseTokens]
+        return [tool.name, tool.description, tool.tool_type === "grep" ? "문서 버전 이력 히스토리 비교" : "", tool.tool_type, tool.execution_strategy, tool.group_name, ...(tool.package_names ?? []), ...testCaseTokens]
           .join(" ")
           .toLowerCase()
           .includes(normalizedQuery);
@@ -354,7 +355,7 @@ export function AdminToolsPanel({
                     <button className="block max-w-96 truncate text-left font-semibold" onClick={() => openToolEditor(tool.id)}>
                       {tool.name}
                     </button>
-                    <div className="max-w-96 truncate text-xs text-slate-500">{tool.description}</div>
+                    <div className="max-w-96 truncate text-xs text-slate-500">{tool.tool_type === "grep" ? "문서 버전·이력 비교 · " : ""}{tool.description}</div>
                   </td>
                   <td className="px-3 py-2">
                     <div className="font-medium text-slate-700">{tool.group_name || "기본"}</div>
@@ -366,7 +367,7 @@ export function AdminToolsPanel({
                   <td className="px-3 py-2">
                     <StatusBadge tone={strategyTone(tool.execution_strategy)}>{tool.execution_strategy}</StatusBadge>
                   </td>
-                  <td className="px-3 py-2">v{tool.version_number}</td>
+                  <td className="px-3 py-2"><ToolHistory tool={tool} /></td>
                   <td className="px-3 py-2">
                     <button className="text-xs font-medium text-slate-700 hover:text-slate-950" onClick={() => openToolEditor(tool.id, "test")}>
                       {tool.test_cases_json?.length ?? 0}개
@@ -402,12 +403,12 @@ export function AdminToolsPanel({
               <div className="flex items-start justify-between gap-3">
                 <button className="min-w-0 text-left" onClick={() => openToolEditor(tool.id)}>
                   <div className="truncate font-semibold">{tool.name}</div>
-                  <div className="truncate text-xs text-slate-500">{tool.description}</div>
+                  <div className="truncate text-xs text-slate-500">{tool.tool_type === "grep" ? "문서 버전·이력 비교 · " : ""}{tool.description}</div>
                 </button>
                 <StatusBadge tone={statusTone(tool.status)}>{tool.status}</StatusBadge>
               </div>
               <div className="mt-2 text-xs text-slate-500">
-                {tool.group_name || "기본"} · {tool.tool_type} · {tool.execution_strategy} · v{tool.version_number} · 테스트 {tool.test_cases_json?.length ?? 0}개 · {tool.timeout_seconds}s
+                {tool.group_name || "기본"} · {tool.tool_type} · {tool.execution_strategy} · <ToolHistory tool={tool} /> · 테스트 {tool.test_cases_json?.length ?? 0}개 · {tool.timeout_seconds}s
               </div>
               <div className="mt-3 flex flex-wrap gap-1">
                 <button className="button h-8 text-xs" onClick={() => openToolEditor(tool.id, "code")}>편집</button>

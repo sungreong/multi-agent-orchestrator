@@ -1,35 +1,36 @@
-import { Archive, CheckCircle2, Clock3, CopyPlus, FilePlus2, PencilLine, Search, Send, Trash2 } from "lucide-react";
+import { DocumentReleaseReview } from "../components/DocumentReleaseReview";
+import { savedMode, type SearchMode } from "../components/DocumentSearchMode";
+import { MIN_PROMPT, readCreation, storeCreation } from "./studioCreation";
+import { StudioSections } from "../components/StudioSections";
+import { Archive, ArrowLeft, CopyPlus, FilePlus2, Search, Send, Trash2 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { StudioReleases } from "../components/StudioReleases";
 import { apiFetch } from "../api/client";
 import {
   assignAgentTools,
-  approvePublishRequest,
   cloneAgent,
   createAgentDraftFromVersion,
-  createTextPromptAsset,
   deleteAgent,
-  deletePromptAsset,
-  listPublishRequests,
   listModelProfileOptions,
   listMineAgents,
   listTools,
-  rebuildAgentRagIndex,
   restoreAgentDraftFromVersion,
   updateAgentDraft,
-  updatePromptAssetMode,
-  usePromptAssetAsSystemPrompt,
 } from "../api/endpoints";
 import { AgentExampleQuestionsPanel } from "../components/AgentExampleQuestionsPanel";
 import { AgentCloneModal } from "../components/AgentCloneModal";
-import { type AgentTestResult } from "../components/AgentTestResultPanel";
 import { AgentModeToggle, AgentSetupGuide, type AgentRegistrationMode } from "../components/AgentRegistrationMode";
 import { AGENT_STARTER_TEMPLATES, type AgentStarterTemplate } from "../components/AgentStarterTemplates";
 import { AgentStudioCreatePanel } from "../components/AgentStudioCreatePanel";
 import { AgentStudioDetailPanel, type AssetUsageMode, type StudioDetailTab } from "../components/AgentStudioDetailPanel";
+import { DevelopmentRequest } from "../components/DevelopmentRequest";
 import { AgentStudioDetailModal } from "../components/AgentStudioDetailModal";
 import { AgentList, ReviewList } from "../components/AgentStudioLists";
-import { createAgentTestLog, type AgentTestRunLog, useAgentStudioTestLogs } from "../hooks/useAgentStudioTestLogs";
+import { AgentStudioActionsMenu, type StudioMenuAction } from "../components/AgentStudioActionsMenu";
+import { useStudioAgentTest } from "../hooks/useStudioAgentTest";
+import { useStudioDocuments } from "../hooks/useStudioDocuments";
+import { defaultCloneName, documentToolOrder, hasDraftFormChanges, normalizeExampleQuestions } from "./agentDraftForm";
 import { useAuthStore } from "../stores/authStore";
 import { useToastStore } from "../stores/toastStore";
 import type { Agent, AgentVersion, ModelProfileOption } from "../types/domain";
@@ -43,28 +44,10 @@ type AgentBuilderPageProps = {
   focusDraftDetailTab?: StudioDetailTab;
 };
 
-const studioSections = [
-  { id: "new", label: "새 작성", icon: FilePlus2 },
-  { id: "drafts", label: "내 초안", icon: PencilLine },
-  { id: "review", label: "배포 예정", icon: Clock3 },
-  { id: "published", label: "운영 중", icon: CheckCircle2 },
-  { id: "inactive", label: "비활성", icon: Archive },
-] as const;
+type ListSection = Exclude<StudioSection, "new">;
 
 const REQUIRED_DOCUMENT_TOOL_TYPES = new Set(["rag", "grep"]);
 const defaultStarterTemplate = AGENT_STARTER_TEMPLATES[0];
-
-function normalizeExampleQuestions(questions: string[]) {
-  const seen = new Set<string>();
-  return questions
-    .map((question) => question.trim())
-    .filter((question) => {
-      if (!question || seen.has(question)) return false;
-      seen.add(question);
-      return true;
-    })
-    .slice(0, 3);
-}
 
 export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0, focusDraftDetailTab = "settings" }: AgentBuilderPageProps) {
   const queryClient = useQueryClient();
@@ -76,11 +59,6 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
     queryKey: ["model-profile-options", "chat"],
     queryFn: () => listModelProfileOptions("chat"),
   });
-  const { data: publishRequests = [] } = useQuery({
-    queryKey: ["publish-requests"],
-    queryFn: listPublishRequests,
-    enabled: user?.role === "admin",
-  });
   const [activeSection, setActiveSection] = useState<StudioSection>("drafts");
   const [activeDetailTab, setActiveDetailTab] = useState<StudioDetailTab>("documents");
   const [studioMode, setStudioMode] = useState<AgentRegistrationMode>("user");
@@ -91,22 +69,33 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
   const [exampleQuestions, setExampleQuestions] = useState(defaultStarterTemplate.exampleQuestions);
   const [modelProvider, setModelProvider] = useState("fake");
   const [modelName, setModelName] = useState("fake-deterministic");
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [searchMode, setSearchMode] = useState<SearchMode>("auto");
   const [temperature, setTemperature] = useState(0.2);
   const [maxOutputTokens, setMaxOutputTokens] = useState(800);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
   const [testInput, setTestInput] = useState(defaultStarterTemplate.testInput);
-  const [testResult, setTestResult] = useState<AgentTestResult | null>(null);
-  const [testError, setTestError] = useState("");
-  const [testingAgent, setTestingAgent] = useState(false);
-  const [activeTestLogId, setActiveTestLogId] = useState<string | null>(null);
   const [publishNote, setPublishNote] = useState("");
   const [selectedToolIds, setSelectedToolIds] = useState<string[]>([]);
+  const creation = { selectedStarterTemplateId, name, description, prompt, exampleQuestions, testInput,
+    selectedToolIds, modelName, modelProvider, searchMode, temperature, maxOutputTokens };
+  const [paused, setPaused] = useState(() => readCreation(user?.id));
+  const [storageFailed, setStorageFailed] = useState(false);
+  const [creating, setCreating] = useState(false);
+  useEffect(() => {
+    if (activeSection !== "new") return;
+    setStorageFailed(!storeCreation(user?.id, creation));
+  }, [activeSection, user?.id, name, description, prompt, exampleQuestions, testInput,
+    selectedToolIds, modelName, modelProvider, searchMode, temperature, maxOutputTokens, selectedStarterTemplateId]);
+
+  function clearCreation() {
+    setPaused(null);
+    storeCreation(user?.id, null);
+  }
+  const handledFocus = useRef<number | null>(null);
   const [agentSearchQuery, setAgentSearchQuery] = useState("");
   const [assetUsageMode, setAssetUsageMode] = useState<AssetUsageMode>("rag");
-  const [textAssetTitle, setTextAssetTitle] = useState("업무 지식.md");
-  const [textAssetContent, setTextAssetContent] = useState("");
-  const [ragStatus, setRagStatus] = useState("");
   const [cloneModalOpen, setCloneModalOpen] = useState(false);
   const [cloneName, setCloneName] = useState("");
   const [cloneIncludeDocuments, setCloneIncludeDocuments] = useState(false);
@@ -141,13 +130,6 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
   const selectedCanCreateManagementDraft = Boolean(
     user?.role === "admin" && selected && selectedVersion && !selectedIsDraftView && !selectedDraftVersion,
   );
-  const selectedPendingPublishRequest = publishRequests.find(
-    (request) =>
-      request.status === "pending" &&
-      request.agent_id === selected?.id &&
-      request.agent_version_id === selectedVersion?.id,
-  );
-  const selectedCanApprovePublish = Boolean(user?.role === "admin" && selectedPendingPublishRequest);
   const publishActionLabel = selectedHasPendingReview
     ? "배포 취소"
     : selected?.status === "published" && !selectedIsDraftView
@@ -161,18 +143,29 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
   const shouldRequireDocumentSearchTools = Boolean(
     documentSearchTools.length &&
       selectedCanManageAssets &&
-      (hasRagAsset || (activeDetailTab === "documents" && assetUsageMode === "rag")),
+      hasRagAsset,
   );
   const requiredToolIds = shouldRequireDocumentSearchTools ? documentSearchTools.map((tool) => tool.id) : [];
   const requiredToolIdsKey = requiredToolIds.join(",");
-  const { logMap: testLogMap, appendLog: appendTestLog, clearLogs: clearTestLogs } = useAgentStudioTestLogs(user?.id);
-  const selectedTestLogs = selectedVersion?.id ? testLogMap[selectedVersion.id] ?? [] : [];
+  const {
+    selectedTestLogs, activeTestLogId, testResult, testError, testingAgent,
+    testAgent, runToolSelectionTest, selectTestLog, clearSelectedTestLogs, resetTest,
+  } = useStudioAgentTest({
+    userId: user?.id, selected, selectedVersion, selectedCanTest, testInput, setTestInput,
+    toolIds: selectedCanManageAssets ? mergeRequiredToolIds(selectedToolIds) : undefined,
+    modelProvider, modelName,
+  });
+  const {
+    textAssetTitle, setTextAssetTitle, textAssetContent, setTextAssetContent, ragStatus,
+    uploadAsset, removeAsset, addTextAsset, changeAssetMode, promoteAsset, rebuildRag,
+  } = useStudioDocuments({
+    selected, selectedCanManageAssets, assetUsageMode, mergeRequiredToolIds,
+    setSelectedToolIds, setPrompt, setSelectedVersionId,
+  });
   const managedModelProfile = modelProfiles.find((profile) => profile.is_active) ?? modelProfiles[0];
   const hasManagedModelProfile = Boolean(managedModelProfile);
-  const canUseDeveloperMode = user?.role === "admin";
-  const effectiveStudioMode = canUseDeveloperMode ? studioMode : "user";
   const hasBasicInfo = Boolean(name.trim() && description.trim());
-  const hasPrompt = prompt.trim().length >= 40;
+  const hasPrompt = prompt.trim().length >= MIN_PROMPT;
   const hasModelConfig = Boolean(hasManagedModelProfile && modelProvider && modelName);
   const canSubmitAgentForm = hasBasicInfo && hasPrompt && hasModelConfig && hasExampleQuestions;
   const draftHasChanges = Boolean(
@@ -186,7 +179,7 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
         exampleQuestions: normalizedExampleQuestions,
         modelProvider,
         modelName,
-        temperature,
+        searchMode, temperature,
         maxOutputTokens,
         toolIds: mergeRequiredToolIds(selectedToolIds),
       }),
@@ -235,7 +228,9 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
   });
   const selectedDetailSubtitle =
     selected && selectedVersion
-      ? `${formatAgentStatus(selected.status)} · ${formatVersionStatus(selectedVersion.lifecycle_status)} · ${versionMeta(selectedVersion)}`
+      ? activeDetailTab === "test" && selectedIsDraftView && studioMode === "user"
+        ? `내 초안 v${selectedVersion.version_number} · 저장된 버전으로 테스트합니다.`
+        : versionMeta(selectedVersion)
       : "Agent 상세";
 
   const normalizedAgentSearchQuery = agentSearchQuery.trim().toLowerCase();
@@ -253,22 +248,66 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
   const reviewItems = allReviewItems.filter((item) => matchesAgentSearch(item.agent));
   const publishedAgents = allPublishedAgents.filter(matchesAgentSearch);
   const inactiveAgents = allInactiveAgents.filter(matchesAgentSearch);
-  const sectionCounts: Record<Exclude<StudioSection, "new">, number> = {
+  const sectionCounts: Record<ListSection, number> = {
     drafts: draftAgents.length,
     review: reviewItems.length,
     published: publishedAgents.length,
     inactive: inactiveAgents.length,
   };
+  const isAuthoring = activeSection === "new";
+  const hasAnyAgent = data.length > 0;
+  const selectedMenuActions: StudioMenuAction[] = [
+    {
+      id: "publish",
+      label: publishActionLabel,
+      icon: selectedCanCancelPublish ? <Archive size={16} /> : <Send size={16} />,
+      title: publishButtonTitle(selected, selectedIsDraftView, selectedHasPendingReview, selectedExampleQuestionCount > 0),
+      disabled: !selectedCanRequestPublish && !selectedCanCancelPublish,
+      onSelect: () => void (selectedCanCancelPublish ? cancelPublish() : requestPublish()),
+    },
+    {
+      id: "clone",
+      label: "복제",
+      icon: <CopyPlus size={16} />,
+      title: selectedCanClone ? "선택한 에이전트 구조를 새 초안으로 복제" : "복제할 에이전트를 선택하세요.",
+      disabled: !selectedCanClone || cloningAgent,
+      onSelect: openCloneModal,
+    },
+    {
+      id: "delete",
+      label: "삭제",
+      icon: <Trash2 size={16} />,
+      title: selected?.status === "published" ? "게시된 에이전트는 관리자 비활성화 후 삭제할 수 있습니다." : "삭제",
+      disabled: !selectedCanDelete,
+      onSelect: () => void deleteSelectedAgent(),
+    },
+  ];
+
+  const resetSearch = normalizedAgentSearchQuery ? (
+    <button className="button" onClick={() => setAgentSearchQuery("")}>검색 초기화</button>
+  ) : null;
+
+  function emptyTextFor(section: ListSection, base: string) {
+    if (normalizedAgentSearchQuery) return `"${agentSearchQuery.trim()}"에 해당하는 에이전트가 없습니다.`;
+    if (paused && !hasAnyAgent) return "작성 중인 내용을 이어서 완성하세요.";
+    if (!hasAnyAgent) return "아직 만든 에이전트가 없습니다. 새 작성으로 첫 에이전트를 만들어 보세요.";
+    if (section === "review") return "검토 중인 항목이 없습니다. 초안에서 배포를 요청하면 이곳에 표시됩니다.";
+    if (section === "published") return "운영 중인 에이전트가 없습니다. 초안을 완성해 배포를 요청하세요.";
+    return base;
+  }
 
   useEffect(() => {
+    if (isAuthoring) return;
     setSelectedToolIds(mergeRequiredToolIds(selectedVersion?.tools.map((tool) => tool.id) ?? []));
     if (!selected || !selectedVersion) return;
     setName(selected.name);
     setDescription(selected.short_description);
     setPrompt(selectedVersion.system_prompt);
     setExampleQuestions(selectedVersion.example_questions ?? []);
+    setTestInput(selectedVersion.example_questions?.[0] ?? "");
     setModelProvider(selectedVersion.model_provider);
     setModelName(selectedVersion.model_name);
+    setSearchMode(savedMode(selectedVersion.runtime_config_json?.search_mode));
     setTemperature(selectedVersion.temperature);
     setMaxOutputTokens(selectedVersion.max_output_tokens);
   }, [selected?.id, selectedVersion?.id]);
@@ -280,23 +319,24 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
 
   useEffect(() => {
     if (!managedModelProfile || selected || activeSection !== "new") return;
+    if (paused && modelProfiles.some(p => p.model_name === paused.modelName && p.provider === paused.modelProvider)) return;
     applyManagedModelDefaults(managedModelProfile);
   }, [activeSection, managedModelProfile?.id, selected?.id]);
 
   useEffect(() => {
-    if (!focusDraftAgentId) return;
+    if (!focusDraftAgentId || handledFocus.current === focusDraftToken) return;
     const focusedAgent = data.find((agent) => agent.id === focusDraftAgentId);
     const draft = focusedAgent ? getDraftVersion(focusedAgent) : undefined;
     if (!focusedAgent || !draft) return;
+    handledFocus.current = focusDraftToken;
+    if (isAuthoring) setPaused(creation);
     setSelectedAgentId(focusedAgent.id);
     setSelectedVersionId(draft.id);
     setDetailModalOpen(true);
     setActiveSection("drafts");
     setActiveDetailTab(focusDraftDetailTab);
     setAgentSearchQuery("");
-    setTestResult(null);
-    setTestError("");
-    setActiveTestLogId(null);
+    resetTest();
     setPublishNote("");
   }, [data, focusDraftAgentId, focusDraftToken, focusDraftDetailTab]);
 
@@ -325,7 +365,7 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
     selected?.id,
     selectedIsDraftView,
     selectedToolIds,
-    temperature,
+    searchMode, temperature,
   ]);
 
   function mergeRequiredToolIds(toolIds: string[]) {
@@ -343,39 +383,32 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
 
   function changeAssetUsageMode(mode: AssetUsageMode) {
     setAssetUsageMode(mode);
-    if (mode === "rag") {
-      setSelectedToolIds((current) => mergeRequiredToolIds(current));
-    }
   }
 
-  function applyStarterTemplate(template: AgentStarterTemplate) {
+  function applyStarterTemplate(template: AgentStarterTemplate, fillOnly = false) {
     setSelectedStarterTemplateId(template.id);
-    setName(template.name);
-    setDescription(template.shortDescription);
-    setPrompt(template.prompt);
-    setTestInput(template.testInput);
-    setExampleQuestions(template.exampleQuestions);
-    const suggestedToolIds = findSuggestedToolIds(template);
-    if (suggestedToolIds.length) {
-      setSelectedToolIds((current) => mergeRequiredToolIds(Array.from(new Set([...current, ...suggestedToolIds]))));
+    if (!fillOnly || !name.trim()) setName(template.name);
+    if (!fillOnly || !description.trim()) setDescription(template.shortDescription);
+    if (!fillOnly || !prompt.trim()) setPrompt(template.prompt);
+    if (!fillOnly || !normalizedExampleQuestions.length) {
+      setTestInput(template.testInput);
+      setExampleQuestions(template.exampleQuestions);
     }
-  }
-
-  function findSuggestedToolIds(template: AgentStarterTemplate) {
-    const keywords = template.toolKeywords.map((keyword) => keyword.toLowerCase());
-    if (!keywords.length) return [];
-    return tools
-      .filter((tool) => tool.status === "active")
-      .filter((tool) => {
-        const haystack = `${tool.name} ${tool.description} ${tool.tool_type}`.toLowerCase();
-        return keywords.some((keyword) => haystack.includes(keyword));
-      })
-      .map((tool) => tool.id)
-      .slice(0, 3);
   }
 
   async function createAgent() {
-    if (!canSubmitAgentForm) return;
+    if (!canSubmitAgentForm || creating) return;
+    setCreating(true);
+    try {
+      await submitCreation();
+    } catch (error) {
+      showToast({ kind: "warning", title: "초안을 저장하지 못했습니다.", message: error instanceof Error ? error.message : "입력 내용을 확인하고 다시 시도하세요." });
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function submitCreation() {
     const agent = await apiFetch<{ id: string }>("/api/agents", {
       method: "POST",
       body: JSON.stringify({
@@ -384,20 +417,21 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
         long_description: description,
         system_prompt: prompt,
         model_provider: modelProvider,
-        model_name: modelName,
+        model_name: modelName, search_mode: searchMode,
         temperature,
         max_output_tokens: maxOutputTokens,
         tool_ids: mergeRequiredToolIds(selectedToolIds),
         example_questions: normalizedExampleQuestions,
       }),
     });
+    clearCreation();
     setSelectedAgentId(agent.id);
     setSelectedVersionId(null);
     setDetailModalOpen(true);
     setActiveSection("drafts");
-    setActiveDetailTab("documents");
+    setActiveDetailTab("test");
     await queryClient.invalidateQueries({ queryKey: ["mine-agents"] });
-    showToast({ kind: "success", title: "초안 생성됨", message: `Agent ID ${agent.id.slice(0, 8)} · 문서와 테스트를 이어서 설정하세요.` });
+    if (studioMode === "developer") showToast({ kind: "success", title: "초안 생성됨", message: "예시 질문을 확인하고 테스트를 실행하세요." });
   }
 
   async function saveAgentDraft() {
@@ -425,7 +459,7 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
       long_description: description,
       system_prompt: prompt,
       model_provider: modelProvider,
-      model_name: modelName,
+      model_name: modelName, search_mode: searchMode,
       temperature,
       max_output_tokens: maxOutputTokens,
       tool_ids: mergeRequiredToolIds(selectedToolIds),
@@ -474,8 +508,7 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
     setSelectedAgentId(null);
     setSelectedVersionId(null);
     setDetailModalOpen(false);
-    setTestResult(null);
-    setTestError("");
+    resetTest();
     await queryClient.invalidateQueries({ queryKey: ["mine-agents"] });
     showToast({ kind: "success", title: "에이전트 삭제됨" });
   }
@@ -485,17 +518,21 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
     setSelectedVersionId(null);
     setDetailModalOpen(false);
     setActiveSection("new");
-    setSelectedStarterTemplateId(defaultStarterTemplate.id);
-    setName(defaultStarterTemplate.name);
-    setDescription(defaultStarterTemplate.shortDescription);
-    setPrompt(defaultStarterTemplate.prompt);
-    setTestInput(defaultStarterTemplate.testInput);
-    setExampleQuestions(defaultStarterTemplate.exampleQuestions);
-    applyManagedModelDefaults(managedModelProfile);
-    setSelectedToolIds([]);
-    setTestResult(null);
-    setTestError("");
-    setActiveTestLogId(null);
+    setSelectedStarterTemplateId(paused ? paused.selectedStarterTemplateId : defaultStarterTemplate.id);
+    setName(paused?.name ?? defaultStarterTemplate.name);
+    setDescription(paused?.description ?? defaultStarterTemplate.shortDescription);
+    setPrompt(paused?.prompt ?? defaultStarterTemplate.prompt);
+    setTestInput(paused?.testInput ?? defaultStarterTemplate.testInput);
+    setExampleQuestions(paused?.exampleQuestions ?? defaultStarterTemplate.exampleQuestions);
+    if (paused && (!modelProfiles.length || modelProfiles.some(p => p.provider === paused.modelProvider && p.model_name === paused.modelName))) {
+      setModelProvider(paused.modelProvider);
+      setModelName(paused.modelName);
+      setTemperature(paused.temperature);
+      setMaxOutputTokens(paused.maxOutputTokens);
+    } else applyManagedModelDefaults(managedModelProfile);
+    setSearchMode(savedMode(paused?.searchMode));
+    setSelectedToolIds(paused?.selectedToolIds ?? []);
+    resetTest();
     setPublishNote("");
     setActiveDetailTab("settings");
   }
@@ -506,9 +543,7 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
     setDetailModalOpen(true);
     setActiveSection(section);
     setActiveDetailTab("settings");
-    setTestResult(null);
-    setTestError("");
-    setActiveTestLogId(null);
+    resetTest();
     setPublishNote("");
   }
 
@@ -543,9 +578,7 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
       setDetailModalOpen(true);
       setActiveSection("drafts");
       setActiveDetailTab(cloneIncludeDocuments ? "documents" : "settings");
-      setTestResult(null);
-      setTestError("");
-      setActiveTestLogId(null);
+      resetTest();
       setPublishNote("");
       setCloneModalOpen(false);
       await queryClient.invalidateQueries({ queryKey: ["mine-agents"] });
@@ -584,104 +617,43 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
       startNewAgent();
       return;
     }
+    if (isAuthoring) setPaused(creation);
     if (activeSection !== section) {
       setSelectedAgentId(null);
       setSelectedVersionId(null);
       setDetailModalOpen(false);
-      setTestResult(null);
-      setTestError("");
+      resetTest();
       setPublishNote("");
       setActiveDetailTab("settings");
     }
     setActiveSection(section);
   }
 
-  async function uploadAsset(file: File) {
-    if (!selected || !selectedCanManageAssets) return;
-    const form = new FormData();
-    form.append("file", file);
-    form.append("usage_mode", assetUsageMode);
-    if (assetUsageMode === "rag") {
-      setSelectedToolIds((current) => mergeRequiredToolIds(current));
-    }
-    await apiFetch(`/api/agents/${selected.id}/prompt-assets`, { method: "POST", body: form });
-    await queryClient.invalidateQueries({ queryKey: ["mine-agents"] });
-    await queryClient.invalidateQueries({ queryKey: ["tools"] });
-    showToast({ kind: "success", title: "문서 업로드됨", message: `${file.name} 문서가 초안에 추가되었습니다.` });
-  }
-
-  async function removeAsset(assetId: string) {
-    if (!selectedCanManageAssets) return;
-    await deletePromptAsset(assetId);
-    await queryClient.invalidateQueries({ queryKey: ["mine-agents"] });
-    showToast({ kind: "success", title: "문서 삭제됨" });
-  }
-
-  async function addTextAsset() {
-    if (!selected || !selectedCanManageAssets || !textAssetContent.trim()) return;
-    const fileType = textAssetTitle.toLowerCase().endsWith(".txt") ? "txt" : "md";
-    await createTextPromptAsset(selected.id, {
-      title: textAssetTitle,
-      content: textAssetContent,
-      file_type: fileType,
-      usage_mode: assetUsageMode,
-    });
-    if (assetUsageMode === "rag") {
-      setSelectedToolIds((current) => mergeRequiredToolIds(current));
-    }
-    setTextAssetContent("");
-    await queryClient.invalidateQueries({ queryKey: ["mine-agents"] });
-    await queryClient.invalidateQueries({ queryKey: ["tools"] });
-    showToast({ kind: "success", title: "문서 추가됨", message: `${textAssetTitle} 문서가 저장되었습니다.` });
-  }
-
-  async function changeAssetMode(assetId: string, mode: AssetUsageMode) {
-    if (!selected || !selectedCanManageAssets) return;
-    await updatePromptAssetMode(selected.id, assetId, mode);
-    if (mode === "rag") {
-      setSelectedToolIds((current) => mergeRequiredToolIds(current));
-    }
-    await queryClient.invalidateQueries({ queryKey: ["mine-agents"] });
-    showToast({ kind: "success", title: "문서 모드 저장됨" });
-  }
-
-  async function promoteAsset(assetId: string) {
-    if (!selected || !selectedCanManageAssets) return;
-    const updated = await usePromptAssetAsSystemPrompt(selected.id, assetId);
-    const version = getDraftVersion(updated) ?? updated.versions[0];
-    setPrompt(version.system_prompt);
-    setSelectedVersionId(version.id);
-    await queryClient.invalidateQueries({ queryKey: ["mine-agents"] });
-    showToast({ kind: "success", title: "시스템 프롬프트 저장됨" });
-  }
-
-  async function rebuildRag() {
-    if (!selected || !selectedCanManageAssets) return;
-    const result = await rebuildAgentRagIndex(selected.id);
-    setRagStatus(`RAG 인덱스 ${result.chunk_count}개 청크 재생성 완료`);
-    showToast({ kind: "success", title: "RAG 인덱스 재생성됨", message: `${result.chunk_count}개 청크를 갱신했습니다.` });
-  }
-
   async function requestPublish() {
-    if (!selected || !selectedCanRequestPublish) return;
+    if (!selectedCanRequestPublish) return;
+    if (draftHasChanges && !canSubmitAgentForm) {
+      showToast({ kind: "warning", title: "초안 설정을 먼저 확인하세요." });
+      return;
+    }
     if (draftHasChanges) {
-      if (!canSubmitAgentForm) return;
-      await updateAgentDraft(selected.id, {
-        name,
-        short_description: description,
-        long_description: description,
-        system_prompt: prompt,
-        model_provider: modelProvider,
-        model_name: modelName,
-        temperature,
-        max_output_tokens: maxOutputTokens,
-        tool_ids: mergeRequiredToolIds(selectedToolIds),
-        example_questions: normalizedExampleQuestions,
-      });
+      if (!canSaveDraft) return;
+      await saveAgentDraft();
+    }
+    setReviewOpen(true);
+  }
+
+  async function submitPublish() {
+    if (!selected || !selectedDraftVersion || !selectedCanRequestPublish || draftHasChanges) {
+      throw new Error("초안을 저장하고 변경 내역을 다시 확인하세요.");
     }
     const publishRequest = await apiFetch<{ agent_version_id: string }>(`/api/agents/${selected.id}/publish-requests`, {
       method: "POST",
-      body: JSON.stringify({ note: publishNote.trim() }),
+      body: JSON.stringify({ note: publishNote.trim(),
+        expected_draft_id: selectedDraftVersion.id, expected_published_id: selected.current_published_version_id,
+        documents: selectedAssetList.map(({ file_name, usage_mode, checksum, document_meta }) => ({
+          file_name, usage_mode, checksum, expected_revision: document_meta?.modified_at ?? "",
+        })),
+      }),
     });
     setActiveSection("review");
     setSelectedVersionId(publishRequest.agent_version_id);
@@ -703,97 +675,11 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
     showToast({ kind: "success", title: "배포 요청 취소됨", message: "검토용 버전을 삭제하고 초안으로 되돌렸습니다." });
   }
 
-  async function approveSelectedPublish() {
-    if (!selected || !selectedPendingPublishRequest) return;
-    await approvePublishRequest(selectedPendingPublishRequest.id, "Approved from Studio.");
-    setActiveSection("published");
-    setSelectedVersionId(selectedPendingPublishRequest.agent_version_id);
-    await queryClient.invalidateQueries({ queryKey: ["publish-requests"] });
-    await queryClient.invalidateQueries({ queryKey: ["mine-agents"] });
-    await queryClient.invalidateQueries({ queryKey: ["hub-agents"] });
-    showToast({ kind: "success", title: "배포 승인됨", message: "Hub에 공개되었습니다." });
-  }
-
   async function saveTools() {
     if (!selected || !selectedCanManageAssets) return;
     await assignAgentTools(selected.id, mergeRequiredToolIds(selectedToolIds));
     await queryClient.invalidateQueries({ queryKey: ["mine-agents"] });
     showToast({ kind: "success", title: "툴 연결 저장됨" });
-  }
-
-  async function testAgent() {
-    if (!selected || !selectedCanTest || testingAgent || !testInput.trim()) return;
-    const startedAt = Date.now();
-    const input = testInput.trim();
-    const toolIds = selectedCanManageAssets ? mergeRequiredToolIds(selectedToolIds) : undefined;
-    setTestingAgent(true);
-    setTestError("");
-    setTestResult(null);
-    setActiveTestLogId(null);
-    try {
-      const result = await apiFetch<AgentTestResult>(`/api/agents/${selected.id}/test-run`, {
-        method: "POST",
-        body: JSON.stringify({ input_message: input, version_id: selectedVersion?.id, tool_ids: toolIds }),
-      });
-      setTestResult(result);
-      rememberTestLog(createAgentTestLog({
-        input,
-        result,
-        startedAt,
-        provider: modelProvider,
-        modelName,
-        promptAssetCount: selectedAssetList.length,
-        toolCount: toolIds?.length ?? selectedVersion?.tools.length ?? 0,
-      }));
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "테스트 실행에 실패했습니다.";
-      setTestError(message);
-      rememberTestLog(createAgentTestLog({
-        input,
-        error: message,
-        startedAt,
-        provider: modelProvider,
-        modelName,
-        promptAssetCount: selectedAssetList.length,
-        toolCount: toolIds?.length ?? selectedVersion?.tools.length ?? 0,
-      }));
-    } finally {
-      setTestingAgent(false);
-    }
-  }
-
-  async function runToolSelectionTest(input: string, toolIds: string[]) {
-    if (!selected || !selectedCanTest) {
-      throw new Error("선택한 버전은 테스트할 수 없습니다.");
-    }
-    return await apiFetch<AgentTestResult>(`/api/agents/${selected.id}/test-run`, {
-      method: "POST",
-      body: JSON.stringify({ input_message: input, version_id: selectedVersion?.id, tool_ids: toolIds }),
-    });
-  }
-
-  function rememberTestLog(log: AgentTestRunLog) {
-    if (!selectedVersion?.id) return;
-    appendTestLog(selectedVersion.id, log);
-    setActiveTestLogId(log.id);
-  }
-
-  function selectTestLog(log: AgentTestRunLog) {
-    setActiveTestLogId(log.id);
-    setTestInput(log.input);
-    setTestResult(log.result ?? null);
-    setTestError(log.error);
-  }
-
-  function clearSelectedTestLogs() {
-    if (!selectedVersion?.id) return;
-    clearTestLogs(selectedVersion.id);
-    setActiveTestLogId(null);
-  }
-
-  function sectionCount(section: StudioSection) {
-    if (section === "new") return null;
-    return sectionCounts[section];
   }
 
   function matchesAgentSearch(agent: Agent) {
@@ -810,108 +696,56 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
     setMaxOutputTokens(profile?.max_output_tokens ?? 800);
   }
 
-  function documentToolOrder(toolType: string) {
-    if (toolType === "rag") return 0;
-    if (toolType === "grep") return 1;
-    return 2;
-  }
-
-  function defaultCloneName(sourceName: string) {
-    const suffix = " 복제본";
-    return `${sourceName.slice(0, 255 - suffix.length)}${suffix}`;
-  }
-
   return (
     <section className="grid gap-3">
       <div className="panel p-3">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="text-lg font-semibold">Agent Studio</h2>
-            <div className="mt-1 text-xs text-slate-500">새 작성, 초안, 배포 예정, 운영 중 항목을 분리해서 관리합니다.</div>
+            <div className="mt-1 text-xs text-slate-500">
+              {isAuthoring ? (storageFailed ? "임시 저장이 차단되었습니다. 새로고침 전에 초안을 저장하세요." : "이 탭에 임시 저장됩니다. 새로고침 후 ‘이어서 작성’으로 복구할 수 있습니다.") : "직접 만든 초안을 테스트하고 배포를 요청하세요. 운영자 또는 관리자 승인 후 Hub에 공개됩니다."}
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <AgentModeToggle
-              mode={effectiveStudioMode}
-              canUseDeveloperMode={canUseDeveloperMode}
-              onChange={setStudioMode}
-            />
-            {selectedPendingPublishRequest ? (
-              <button
-                className="button button-primary"
-                disabled={!selectedCanApprovePublish}
-                title={selectedCanApprovePublish ? "검토 중인 버전을 운영 중으로 배포합니다." : "관리자만 배포 승인할 수 있습니다."}
-                onClick={approveSelectedPublish}
-              >
-                <CheckCircle2 size={16} /> 배포 승인
+            {isAuthoring && (
+              <AgentModeToggle mode={studioMode} onChange={setStudioMode} />
+            )}
+            {!isAuthoring && paused && <button className="button" onClick={() => {
+              if (window.confirm("임시 보관한 작성 내용을 지울까요?")) clearCreation();
+            }}>임시 내용 삭제</button>}
+            {!isAuthoring && selected ? <AgentStudioActionsMenu actions={selectedMenuActions} /> : null}
+            {isAuthoring ? (
+              <button className="button" disabled={creating} onClick={() => openSection("drafts")}>
+                <ArrowLeft size={16} /> 목록으로
               </button>
-            ) : null}
-            <button
-              className="button"
-              disabled={!selectedCanRequestPublish && !selectedCanCancelPublish}
-              title={publishButtonTitle(selected, selectedIsDraftView, selectedHasPendingReview, selectedExampleQuestionCount > 0)}
-              onClick={selectedCanCancelPublish ? cancelPublish : requestPublish}
-            >
-              {selectedCanCancelPublish ? <Archive size={16} /> : <Send size={16} />} {publishActionLabel}
-            </button>
-            <button
-              className="button"
-              disabled={!selectedCanDelete}
-              title={selected?.status === "published" ? "게시된 에이전트는 관리자 비활성화 후 삭제할 수 있습니다." : "삭제"}
-              onClick={deleteSelectedAgent}
-            >
-              <Trash2 size={16} /> 삭제
-            </button>
-            <button
-              className="button"
-              disabled={!selectedCanClone || cloningAgent}
-              title={selectedCanClone ? "선택한 에이전트 구조를 새 초안으로 복제" : "복제할 에이전트를 선택하세요."}
-              onClick={openCloneModal}
-            >
-              <CopyPlus size={16} /> 복제
-            </button>
-            <button className="button button-primary" onClick={startNewAgent}>
-              <FilePlus2 size={16} /> 새 작성
-            </button>
+            ) : (
+              <button className="button button-primary" onClick={startNewAgent}>
+                <FilePlus2 size={16} /> {paused ? "이어서 작성" : "새 작성"}
+              </button>
+            )}
           </div>
         </div>
-        <div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
-          {studioSections.map((item) => {
-            const Icon = item.icon;
-            const isActive = activeSection === item.id;
-            const count = sectionCount(item.id);
-            return (
-              <button
-                key={item.id}
-                className={`button h-9 justify-between py-1.5 ${isActive ? "button-primary" : ""}`}
-                onClick={() => openSection(item.id)}
-              >
-                <span className="inline-flex items-center gap-2">
-                  <Icon size={16} /> {item.label}
-                </span>
-                {count !== null ? (
-                  <span
-                    className={`px-1.5 text-xs ${isActive ? "bg-white text-slate-900" : "bg-slate-900 text-white"}`}
-                    style={{ borderRadius: 999 }}
-                  >
-                    {count}
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
-        {activeSection !== "new" ? (
-          <div className="mt-3">
-            <AgentSetupGuide mode={effectiveStudioMode} isAdmin={canUseDeveloperMode} />
-          </div>
+        {!isAuthoring && (
+          <>
+            <StudioSections active={activeSection} counts={sectionCounts} onSelect={openSection} />
+            <StudioReleases key={user?.id} agents={data} drafts={activeSection === "drafts" ? draftAgents : []}
+              dirtyId={draftHasChanges ? selected?.id : undefined} />
+          </>
+        )}
+        {isAuthoring ? (
+          <details className="mt-3">
+            <summary className="cursor-pointer text-sm text-slate-600">작성 단계 안내</summary>
+            <AgentSetupGuide mode={studioMode} isAdmin={user?.role === "admin"} />
+          </details>
         ) : null}
 
         {activeSection === "new" ? (
           <AgentStudioCreatePanel
-            mode={effectiveStudioMode}
+            mode={studioMode}
             selectedStarterTemplateId={selectedStarterTemplateId}
             hasManagedModelProfile={hasManagedModelProfile}
             setupItems={newSetupItems}
+            creating={creating}
             canCreate={canSubmitAgentForm}
             name={name}
             description={description}
@@ -919,7 +753,7 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
             exampleQuestions={exampleQuestions}
             modelProvider={modelProvider}
             modelName={modelName}
-            temperature={temperature}
+            searchMode={searchMode} onSearchMode={setSearchMode} temperature={temperature}
             maxOutputTokens={maxOutputTokens}
             tools={tools}
             selectedToolIds={selectedToolIds}
@@ -954,7 +788,8 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
                   agents={draftAgents}
                   selectedAgentId={selectedAgentId}
                   selectedVersionId={selectedVersionId}
-                  emptyText="작성 중인 초안이 없습니다."
+                  emptyText={emptyTextFor("drafts", "작성 중인 초안이 없습니다. 새 작성으로 시작하세요.")}
+                  emptyAction={resetSearch}
                   versionForAgent={getDraftVersion}
                   badge={(version) => formatVersionStatus(version?.lifecycle_status ?? "draft")}
                   onSelect={(agent, version) => selectAgent(agent, version, "drafts")}
@@ -965,6 +800,8 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
                   items={reviewItems}
                   selectedAgentId={selectedAgentId}
                   selectedVersionId={selectedVersionId}
+                  emptyText={emptyTextFor("review", "")}
+                  emptyAction={resetSearch}
                   onSelect={(agent, version) => selectAgent(agent, version, "review")}
                 />
               ) : null}
@@ -973,7 +810,8 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
                   agents={publishedAgents}
                   selectedAgentId={selectedAgentId}
                   selectedVersionId={selectedVersionId}
-                  emptyText="운영 중인 에이전트가 없습니다."
+                  emptyText={emptyTextFor("published", "")}
+                  emptyAction={resetSearch}
                   versionForAgent={getPublishedVersion}
                   badge={() => "운영 중"}
                   onSelect={(agent, version) => selectAgent(agent, version, "published")}
@@ -984,7 +822,8 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
                   agents={inactiveAgents}
                   selectedAgentId={selectedAgentId}
                   selectedVersionId={selectedVersionId}
-                  emptyText="비활성 에이전트가 없습니다."
+                  emptyText={emptyTextFor("inactive", "비활성 에이전트가 없습니다.")}
+                  emptyAction={resetSearch}
                   versionForAgent={getLatestVersion}
                   badge={(_, agent) => formatAgentStatus(agent.status)}
                   onSelect={(agent, version) => selectAgent(agent, version, "inactive")}
@@ -998,6 +837,13 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
                 subtitle={selectedDetailSubtitle}
                 onClose={() => setDetailModalOpen(false)}
               >
+                {selectedIsDraftView && selectedVersion && user && (
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <AgentModeToggle mode={studioMode} onChange={setStudioMode} />
+                    <DevelopmentRequest key={selectedVersion.id} userId={user.id} name={selected.name}
+                      version={selectedVersion} log={selectedTestLogs[0]} />
+                  </div>
+                )}
                 <AgentStudioDetailPanel
                   selected={selected}
                   selectedVersion={selectedVersion}
@@ -1014,14 +860,14 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
                   draftVersionId={selectedDraftVersion?.id ?? null}
                   publishNote={publishNote}
                   publishActionLabel={publishActionLabel}
-                  effectiveStudioMode={effectiveStudioMode}
+                  effectiveStudioMode={studioMode}
                   name={name}
                   description={description}
                   prompt={prompt}
                   exampleQuestions={exampleQuestions}
                   modelProvider={modelProvider}
                   modelName={modelName}
-                  temperature={temperature}
+                  searchMode={searchMode} onSearchMode={setSearchMode} temperature={temperature}
                   maxOutputTokens={maxOutputTokens}
                   hasManagedModelProfile={hasManagedModelProfile}
                   canSaveDraft={canSaveDraft}
@@ -1078,6 +924,11 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
             ) : null}
           </>
         )}
+        {reviewOpen && selected && selectedDraftVersion && (
+          <DocumentReleaseReview agent={selected} lastTest={selectedTestLogs.find(log => log.result?.tested_documents)?.result?.tested_documents} name={name} draft={selectedDraftVersion} published={selected.current_published_version_id ? selectedPublishedVersion : undefined}
+            dirty={draftHasChanges} note={publishNote} onNote={setPublishNote}
+            onClose={() => setReviewOpen(false)} onConfirm={submitPublish} />
+        )}
         {cloneModalOpen && selected && selectedVersion ? (
           <AgentCloneModal
             agent={selected}
@@ -1094,37 +945,4 @@ export function AgentBuilderPage({ focusDraftAgentId = null, focusDraftToken = 0
       </div>
     </section>
   );
-}
-
-function hasDraftFormChanges(
-  agent: Agent,
-  version: AgentVersion,
-  current: {
-    name: string;
-    description: string;
-    prompt: string;
-    exampleQuestions: string[];
-    modelProvider: string;
-    modelName: string;
-    temperature: number;
-    maxOutputTokens: number;
-    toolIds: string[];
-  },
-) {
-  return (
-    agent.name !== current.name ||
-    agent.short_description !== current.description ||
-    agent.long_description !== current.description ||
-    version.system_prompt !== current.prompt ||
-    version.model_provider !== current.modelProvider ||
-    version.model_name !== current.modelName ||
-    version.temperature !== current.temperature ||
-    version.max_output_tokens !== current.maxOutputTokens ||
-    !sameOrderedList(version.example_questions, current.exampleQuestions) ||
-    !sameOrderedList(version.tools.map((tool) => tool.id), current.toolIds)
-  );
-}
-
-function sameOrderedList(left: string[], right: string[]) {
-  return left.length === right.length && left.every((item, index) => item === right[index]);
 }

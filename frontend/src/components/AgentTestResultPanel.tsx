@@ -15,6 +15,7 @@ type ToolResult = {
 };
 
 export type AgentTestResult = {
+  tested_documents?: Array<{ file_name: string; checksum: string; usage_mode: "rag" | "prompt_context" | "system_prompt" }>;
   output: string;
   compiled_prompt_preview?: string;
   model_config?: Record<string, unknown>;

@@ -2,21 +2,27 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncGenerator
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import update
+import anyio
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent_runtime.budget import BudgetExceeded, run_budget
+from app.agent_runtime.execution_modes import TEMPLATES, is_failed_result
 from app.agent_runtime.graph import build_runtime_graph
 from app.agent_runtime.rag_references import collect_rag_references
-from app.models.chat import ChatMessage
-from app.models.chat import ChatSession
+from app.models.chat import ChatMessage, ChatSession
 from app.models.run import AgentRun, AgentRunAgent, AgentRunStep
 from app.schemas.runtime import RuntimeRunRequest
 from app.services.audit_service import write_audit
+from app.services.run_lifecycle import end_unfinished_run
+
+TERMINAL_AGENT_STATUSES = frozenset({"completed", "failed", "blocked", "skipped", "cancelled"})
 
 
 def sse(event: str, data: dict, *, event_id: int | None = None) -> bytes:
@@ -51,7 +57,9 @@ async def persist_step(
 
 async def update_run_agent_status(session: AsyncSession, run_id: str, status: str) -> None:
     await session.execute(
-        update(AgentRunAgent).where(AgentRunAgent.run_id == run_id).values(status=status)
+        update(AgentRunAgent)
+        .where(AgentRunAgent.run_id == run_id, AgentRunAgent.status.not_in(TERMINAL_AGENT_STATUSES))
+        .values(status=status)
     )
 
 
@@ -177,6 +185,12 @@ async def persist_run_result(
             output_text=str(result["synthesis_verification"].get("final_status", "")),
             metadata=result["synthesis_verification"],
         )
+    for critique in result.get("debate_critiques", []):
+        await persist_step(
+            session, run_id=run.id, step_type="critique", agent_version_id=critique["agent_version_id"],
+            output_text=critique.get("critique", ""),
+            metadata={"agent_name": critique["agent_name"], "status": critique["status"]},
+        )
     for item in result.get("worker_results", []):
         model_config = item.get("model_config", {})
         await persist_step(
@@ -245,8 +259,94 @@ async def persist_run_result(
         )
 
 
+async def _finalize_interrupted_run(
+    session: AsyncSession, payload: RuntimeRunRequest, reason: str
+) -> None:
+    try:
+        await session.rollback()
+        await end_unfinished_run(session, payload.run_id, payload.user_id, reason)
+    except Exception:
+        logging.getLogger(__name__).exception("Failed to finalize interrupted run %s", payload.run_id)
+        with suppress(Exception):
+            await session.rollback()
+
+
+async def _finalize_shielded(
+    session: AsyncSession, payload: RuntimeRunRequest, reason: str
+) -> None:
+    task = asyncio.ensure_future(_finalize_interrupted_run(session, payload, reason))
+    with anyio.CancelScope(shield=True):
+        while not task.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.shield(task)
+
+
 async def stream_runtime_events(
     session: AsyncSession, payload: RuntimeRunRequest
+) -> AsyncGenerator[bytes, None]:
+    inner = _stream_runtime_events(session, payload)
+    try:
+        async for chunk in inner:
+            yield chunk
+    except GeneratorExit:
+        await _finalize_shielded(session, payload, "runtime_stream_closed")
+        raise
+    except asyncio.CancelledError:
+        await _finalize_shielded(session, payload, "runtime_cancelled")
+        raise
+    finally:
+        with suppress(Exception):
+            await inner.aclose()
+
+
+class RunStopped(Exception):
+    pass
+
+
+async def monitored_graph(session: AsyncSession, state: dict):
+    """Keep polling cancellation even while an LLM or tool is silent."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + state["runtime_settings"].get("timeout_seconds", 180)
+    check_at = loop.time() + 0.5
+    async with aclosing(iter_graph_stream(state)) as stream:
+        while True:
+            item = asyncio.create_task(anext(stream))
+            try:
+                while True:
+                    done, _ = await asyncio.wait({item}, timeout=max(0, min(deadline, check_at) - loop.time()))
+                    if loop.time() >= deadline:
+                        raise TimeoutError("runtime_timeout")
+                    if loop.time() >= check_at:
+                        status = await session.scalar(select(AgentRun.status).where(AgentRun.id == state["run_id"]))
+                        await session.commit()
+                        if status != "running":
+                            raise RunStopped
+                        check_at = loop.time() + 0.5
+                    if done:
+                        break
+                try:
+                    value = item.result()
+                except StopAsyncIteration:
+                    return
+                yield value
+            finally:
+                if not item.done():
+                    item.cancel()
+                with anyio.CancelScope(shield=True):
+                    await asyncio.gather(item, return_exceptions=True)
+
+
+async def _stream_runtime_events(
+    session: AsyncSession, payload: RuntimeRunRequest
+) -> AsyncGenerator[bytes, None]:
+    with run_budget(payload.runtime_settings) as budget:
+        async with aclosing(_execute_run(session, payload, budget)) as stream:
+            async for chunk in stream:
+                yield chunk
+
+
+async def _execute_run(
+    session: AsyncSession, payload: RuntimeRunRequest, budget
 ) -> AsyncGenerator[bytes, None]:
     seq = 0
 
@@ -261,12 +361,18 @@ async def stream_runtime_events(
         return sse(event, event_data, event_id=seq)
 
     run = await session.get(AgentRun, payload.run_id)
-    if run is None:
+    if run is None or run.user_id != payload.user_id:
         yield emit("run.failed", {"error": "run_not_found"})
         return
 
-    run.status = "running"
-    run.started_at = datetime.now(UTC)
+    claimed = await session.execute(
+        update(AgentRun).where(AgentRun.id == run.id, AgentRun.status == "created")
+        .values(status="running", started_at=datetime.now(UTC))
+    )
+    if not claimed.rowcount:
+        await session.rollback()
+        yield emit("run.failed", {"error": "run_not_pending", "terminal": True})
+        return
     await update_run_agent_status(session, run.id, "running")
     await session.commit()
     yield emit("run.started", {"execution_mode": run.execution_mode})
@@ -294,19 +400,43 @@ async def stream_runtime_events(
     result["guardrail_reports"] = []
     result["errors"] = []
     try:
-        async for mode, chunk in iter_graph_stream(state):
-            if mode == "heartbeat":
-                yield emit("heartbeat")
-                continue
-            if mode == "updates":
-                merge_graph_update(result, chunk)
-                continue
-            if mode == "custom":
-                event = chunk.get("event", "runtime.event")
-                data = chunk.get("data", {})
-                yield emit(event, data if isinstance(data, dict) else {"value": data})
+        async with aclosing(monitored_graph(session, state)) as graph_events:
+            async for mode, chunk in graph_events:
+                if mode == "heartbeat":
+                    yield emit("heartbeat")
+                    continue
+                if mode == "updates":
+                    merge_graph_update(result, chunk)
+                    continue
+                if mode == "custom":
+                    event = chunk.get("event", "runtime.event")
+                    data = chunk.get("data", {})
+                    yield emit(event, {**(data if isinstance(data, dict) else {"value": data}), "usage": budget.summary()})
 
+        if budget.token_limit is not None and budget.output_tokens > budget.token_limit:
+            raise BudgetExceeded("output_budget_exceeded")
+        # Acquire the write lock conditionally before storing any result or message.
+        current = await session.execute(
+            update(AgentRun).where(AgentRun.id == payload.run_id, AgentRun.status == "running")
+            .values(status="running")
+        )
+        if not current.rowcount:
+            raise RunStopped
+        await persist_step(session, run_id=run.id, step_type="usage", output_text="", metadata=budget.summary())
         effective_mode = result.get("execution_mode", payload.execution_mode)
+        workers = result.get("worker_results", [])
+        failed = [item["agent_version_id"] for item in workers if is_failed_result(item)]
+        if failed:
+            await session.execute(update(AgentRunAgent).where(
+                AgentRunAgent.run_id == run.id, AgentRunAgent.agent_version_id.in_(failed)
+            ).values(status="failed"))
+            if len(failed) == len(workers):
+                result["errors"].append("all_agents_failed")
+        if effective_mode == "auto" and workers:
+            await session.execute(update(AgentRunAgent).where(
+                AgentRunAgent.run_id == run.id,
+                AgentRunAgent.agent_version_id.not_in([item["agent_version_id"] for item in workers]),
+            ).values(status="skipped", routed=False))
         await persist_run_result(session, run, result)
         final_answer = result.get("final_answer", "")
         rag_references = collect_rag_references(result.get("worker_results", []))
@@ -342,7 +472,11 @@ async def stream_runtime_events(
             run.execution_mode = effective_mode
             run.final_answer = final_answer
             await update_run_agent_status(session, run.id, "completed")
-            final_step = "single_agent_answer" if effective_mode == "single_agent" else "synthesizer"
+            final_step = {
+                **dict.fromkeys(TEMPLATES, "template_finalizer"),
+                "single_agent": "single_agent_answer", "compare_mode": "compare_finalizer",
+                "majority_vote": "decision_finalizer", "judge": "decision_finalizer", "refine": "decision_finalizer",
+            }.get(effective_mode, "synthesizer")
             await persist_step(
                 session,
                 run_id=run.id,
@@ -378,29 +512,23 @@ async def stream_runtime_events(
                 "run.completed",
                 {
                     "final_answer": final_answer,
+                    "failed_version_ids": failed,
+                    "usage": budget.summary(),
                     "execution_mode": effective_mode,
                     "rag_references": rag_references,
                 },
             )
+    except RunStopped:
+        await session.rollback()
+        yield emit("run.failed", {"error": "run_cancelled", "status": "cancelled", "terminal": True})
     except Exception as exc:
-        run.status = "failed"
-        await update_run_agent_status(session, run.id, "failed")
-        run.completed_at = datetime.now(UTC)
-        await persist_step(
-            session,
-            run_id=run.id,
-            step_type="error",
-            output_text="",
-            metadata={"error": str(exc)},
-        )
-        await write_audit(
-            session,
-            actor_user_id=payload.user_id,
-            action="agent_run.failed",
-            entity_type="agent_run",
-            entity_id=run.id,
-            request_id=run.id,
-            metadata={"error": str(exc)},
-        )
-        await session.commit()
-        yield emit("run.failed", {"error": str(exc), "status": "failed", "terminal": True})
+        reason = "runtime_error"
+        if isinstance(exc, TimeoutError):
+            reason = "runtime_timeout"
+        elif isinstance(exc, BudgetExceeded) or budget.exhausted:
+            reason = "output_budget_exceeded"
+        else:
+            logging.getLogger(__name__).exception("Runtime error for %s", payload.run_id)
+        await session.rollback()
+        await end_unfinished_run(session, payload.run_id, payload.user_id, reason)
+        yield emit("run.failed", {"error": reason, "usage": budget.summary(), "status": "failed", "terminal": True})

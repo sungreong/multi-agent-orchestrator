@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import re
+from collections import deque
+from collections.abc import Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from sqlalchemy import select
@@ -10,7 +13,6 @@ from app.core.errors import ApiError
 from app.models.agent import PromptAsset
 from app.services.prompt_file_service import PromptFileService
 from app.services.system_settings_service import SystemSettingsService
-
 
 MARKDOWN_CONTEXT_SEARCH_TOOL_SCHEMA = {
     "name": "markdown_context_search",
@@ -165,10 +167,23 @@ class _Heading:
     path: list[str]
 
 
+document_text_cache: ContextVar[dict | None] = ContextVar("document_text_cache", default=None)
+
+
 class MarkdownContextSearchService:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
         self.files = PromptFileService()
+        self.next_offset: int | None = None
+
+    def read_text(self, asset: PromptAsset) -> str:
+        cache = document_text_cache.get()
+        if cache is None:
+            return self.files.read_prompt_asset(asset)
+        key = (asset.agent_version_id, asset.id, asset.checksum)
+        if key not in cache:
+            cache[key] = self.files.read_prompt_asset(asset)
+        return cache[key]
 
     async def search(
         self,
@@ -182,11 +197,13 @@ class MarkdownContextSearchService:
         match_mode: str = "any",
         context_lines: int = 4,
         max_section_lines: int = 80,
+        offset: int = 0,
         max_results: int = 8,
         max_chars_per_result: int = 2500,
         ignore_case: bool = True,
         ignore_code_blocks: bool = True,
     ) -> list[MarkdownContextSearchResult]:
+        self.next_offset = None
         normalized_keywords = normalize_markdown_keywords(keywords)
         if not normalized_keywords:
             return []
@@ -206,18 +223,28 @@ class MarkdownContextSearchService:
             "ignore_case": ignore_case,
             "ignore_code_blocks": ignore_code_blocks,
         }
-        results: list[MarkdownContextSearchResult] = []
-        for asset in await self._load_markdown_assets(
-            agent_version_id,
-            prompt_asset_ids=prompt_asset_ids,
-            file_paths=file_paths,
-            root_dirs=root_dirs,
-        ):
-            content = self.files.read_prompt_asset(asset)
-            results.extend(self._search_asset(asset, content, normalized_keywords, options))
-            if len(results) >= options["max_results"]:
+        streams = deque(
+            self._search_asset(asset, normalized_keywords, options)
+            for asset in await self._load_markdown_assets(
+                agent_version_id, prompt_asset_ids=prompt_asset_ids, file_paths=file_paths, root_dirs=root_dirs,
+            )
+        )
+        results = []
+        skipped = 0
+        while streams:
+            stream = streams.popleft()
+            item = next(stream, None)
+            if item is None:
+                continue
+            streams.append(stream)
+            if skipped < offset:
+                skipped += 1
+            elif len(results) == options["max_results"]:
+                self.next_offset = skipped + len(results)
                 break
-        return results[: options["max_results"]]
+            else:
+                results.append(item)
+        return results
 
     async def _load_markdown_assets(
         self,
@@ -237,7 +264,7 @@ class MarkdownContextSearchService:
         assets = list(
             (
                 await self.session.scalars(
-                    select(PromptAsset).where(*filters).order_by(PromptAsset.sort_order)
+                    select(PromptAsset).where(*filters).order_by(PromptAsset.sort_order, PromptAsset.id)
                 )
             ).all()
         )
@@ -250,10 +277,10 @@ class MarkdownContextSearchService:
     def _search_asset(
         self,
         asset: PromptAsset,
-        content: str,
         keywords: list[str],
         options: dict,
-    ) -> list[MarkdownContextSearchResult]:
+    ) -> Iterator[MarkdownContextSearchResult]:
+        content = self.read_text(asset)
         lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         outside_code = _outside_code_block_mask(lines)
         searchable_lines = _searchable_lines(lines, outside_code, options["ignore_code_blocks"])
@@ -263,7 +290,6 @@ class MarkdownContextSearchService:
             for line_number, line in enumerate(searchable_lines, start=1)
             if _contains_any(line, keywords, options["ignore_case"])
         ]
-        results: list[MarkdownContextSearchResult] = []
         seen_ranges: set[tuple[int, int]] = set()
         for line_number in candidate_lines:
             start_line, end_line = _context_range(
@@ -293,23 +319,19 @@ class MarkdownContextSearchService:
                 keywords,
                 options["ignore_case"],
             )
-            results.append(
-                MarkdownContextSearchResult(
-                    prompt_asset_id=asset.id,
-                    file_name=asset.file_name,
-                    file_path=asset.content_path,
-                    start_line=start_line,
-                    end_line=end_line,
-                    heading_path=_heading_path_for_line(headings, line_number),
-                    matched_lines=matched_lines,
-                    matched_keywords=_matched_keywords(block_text, keywords, options["ignore_case"]),
-                    excerpt=_truncate_excerpt(
-                        "\n".join(lines[start_line - 1:end_line]),
-                        options["max_chars_per_result"],
-                    ),
-                )
+            yield MarkdownContextSearchResult(
+                prompt_asset_id=asset.id,
+                file_name=asset.file_name,
+                file_path=asset.content_path,
+                start_line=start_line,
+                end_line=end_line,
+                heading_path=_heading_path_for_line(headings, line_number),
+                matched_lines=matched_lines,
+                matched_keywords=_matched_keywords(block_text, keywords, options["ignore_case"]),
+                excerpt=_truncate_excerpt(
+                    "\n".join(lines[start_line - 1:end_line]), options["max_chars_per_result"],
+                ),
             )
-        return results
 
 
 def format_markdown_context_results(results: list[MarkdownContextSearchResult]) -> dict:
@@ -539,7 +561,9 @@ def _matched_lines(
     for line_number in range(start_line, end_line + 1):
         searchable = searchable_lines[line_number - 1]
         if _contains_any(searchable, keywords, ignore_case):
-            matches.append({"line": line_number, "text": lines[line_number - 1].strip()})
+            matches.append({"line": line_number, "text": lines[line_number - 1].strip()[:500]})
+            if len(matches) == 12:
+                break
     return matches
 
 

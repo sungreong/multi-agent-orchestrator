@@ -19,7 +19,6 @@ describe("ChatQuickStart", () => {
     const html = renderToStaticMarkup(
       <ChatQuickStart
         selected={[]}
-        maxSelectedAgents={3}
         isSingleAgent={false}
         onOpenAgentPicker={() => undefined}
         onOpenHub={() => undefined}
@@ -28,12 +27,10 @@ describe("ChatQuickStart", () => {
       />,
     );
 
-    expect(html).toContain("먼저 실행할 Agent를 선택하세요");
-    expect(html).toContain("빠른 테스트");
-    expect(html).toContain("Agent 선택");
-    expect(html).toContain("질문 입력");
-    expect(html).toContain("답변과 Trace 확인");
-    expect(html).toContain("심화 설계");
+    expect(html).toContain("질문을 먼저 쓰거나");
+    expect(html).toContain("에이전트 선택");
+    expect(html).toContain("Hub에서 찾기");
+    expect(html).not.toContain("예시 질문 넣기");
     expect(html).toContain("Studio에서 만들기");
   });
 
@@ -41,16 +38,34 @@ describe("ChatQuickStart", () => {
     const html = renderToStaticMarkup(
       <ChatQuickStart
         selected={[agent, { ...agent, agent_id: "agent-2", version_id: "version-2", name: "계산 검산" }]}
-        maxSelectedAgents={3}
         isSingleAgent={false}
         onOpenAgentPicker={() => undefined}
         onUseExample={() => undefined}
       />,
     );
 
-    expect(html).toContain("간단히 입력해서 테스트하세요");
-    expect(html).toContain("2개 Agent가 함께 답하고 Trace에서 역할별 출력을 확인합니다.");
-    expect(html).toContain("2/3");
-    expect(html).toContain("Agent 추가");
+    expect(html).toContain("무엇을 물어볼까요?");
+    expect(html).toContain("2개 에이전트의 답변을 종합합니다.");
+    expect(html).not.toContain("선택 변경");
+    expect(html).toContain("예시 질문 넣기");
+  });
+
+  it("shows the chosen mode without promising synthesis in compare mode", () => {
+    const html = renderToStaticMarkup(
+      <ChatQuickStart selected={[agent, { ...agent, version_id: "other" }]} isSingleAgent={false}
+        modeLabel="비교 · 개별 답변 유지" onUseExample={() => undefined} onOpenAgentPicker={() => undefined} />,
+    );
+    expect(html).toContain("2개 선택 · 비교 · 개별 답변 유지");
+    expect(html).not.toContain("답변을 종합합니다");
+  });
+
+  it("only offers accessible shortcuts and protects an existing question", () => {
+    const props = { onUseExample: () => undefined, onOpenAgentPicker: () => undefined, hasInput: true };
+    const html = renderToStaticMarkup(<ChatQuickStart {...props} selected={[]} available={[agent]}
+      favorites={["removed", agent.version_id]} onChoose={() => undefined} isSingleAgent={false} />);
+    expect(html).toContain("정책 Q&amp;A");
+    expect(html).not.toContain("removed");
+    const chosen = renderToStaticMarkup(<ChatQuickStart {...props} selected={[agent]} isSingleAgent />);
+    expect(chosen).not.toContain("예시 질문 넣기");
   });
 });

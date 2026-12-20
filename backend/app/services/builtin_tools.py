@@ -6,9 +6,10 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.document_research import browse_documents
 from app.services.markdown_context_search_service import (
-    format_markdown_context_results,
     MarkdownContextSearchService,
+    format_markdown_context_results,
 )
 from app.services.rag_service import (
     RAG_SEARCH_TOP_K_MAX,
@@ -18,7 +19,6 @@ from app.services.rag_service import (
 )
 from app.services.search_query_rewriter import rewrite_grep_keywords, rewrite_search_query
 from app.services.system_settings_service import SystemSettingsService
-
 
 RAG_TOOL_TYPE = "rag"
 MARKDOWN_GREP_TOOL_TYPE = "grep"
@@ -81,6 +81,7 @@ async def run_contextual_tool(
     tool: Any,
     input_message: str,
     payload: dict[str, Any] | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     tool_type = _tool_value(tool, "tool_type", "")
     tool_payload = payload or contextual_tool_payload(tool, input_message)
@@ -88,7 +89,7 @@ async def run_contextual_tool(
     if tool_type == RAG_TOOL_TYPE:
         result = await _run_rag_tool(session, agent_version_id, input_message, tool_payload)
     elif tool_type == MARKDOWN_GREP_TOOL_TYPE:
-        result = await _run_markdown_grep_tool(session, agent_version_id, tool_payload)
+        result = await _run_markdown_grep_tool(session, agent_version_id, tool_payload, user_id)
     else:
         result = {"ok": False, "result": None, "error": "unknown_contextual_tool"}
     result["elapsed_ms"] = int((perf_counter() - started) * 1000)
@@ -143,11 +144,16 @@ async def _run_markdown_grep_tool(
     session: AsyncSession,
     agent_version_id: str,
     payload: dict[str, Any],
+    user_id: str | None = None,
 ) -> dict[str, Any]:
+    service = MarkdownContextSearchService(session)
+    if payload.get("operation", "search") != "search":
+        return await browse_documents(service, agent_version_id, payload, user_id)
     keywords = _payload_keywords(payload)
-    results = await MarkdownContextSearchService(session).search(
+    results = await service.search(
         agent_version_id,
         keywords,
+        offset=_payload_int(payload, "offset", 0, minimum=0, maximum=10000000),
         prompt_asset_ids=_payload_list(payload, "prompt_asset_ids"),
         file_paths=_payload_list(payload, "file_paths"),
         root_dirs=_payload_list(payload, "root_dirs"),
@@ -173,6 +179,7 @@ async def _run_markdown_grep_tool(
             "original_query": str(payload.get("original_query") or payload.get("query") or ""),
             "keywords": keywords,
             "prompt_asset_ids": _payload_list(payload, "prompt_asset_ids") or [],
+            "next_offset": service.next_offset,
             **format_markdown_context_results(results),
         },
         "error": "",

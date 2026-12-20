@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,7 +9,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.database import get_session
 from app.core.errors import ApiError
-from app.core.security import get_request_id, require_admin
+from app.core.security import OPERATION_ROLES, get_request_id, require_admin, require_operator
 from app.models.agent import Agent, AgentVersion, PublishRequest
 from app.models.guardrail import GuardrailReport
 from app.models.tool import AgentVersionTool
@@ -16,15 +18,14 @@ from app.repositories.agent_repository import AgentRepository
 from app.schemas.admin import (
     AgentDbRow,
     AgentToolDbRow,
-    GuardrailReportRead,
     AgentVersionDbRow,
+    GuardrailReportRead,
     PromptAssetDbRow,
     PublishRequestDetail,
     PublishRequestRead,
     ReviewRequest,
 )
-from app.schemas.agent import AgentCreate, AgentRead
-from app.schemas.agent import AgentDraftUpdate
+from app.schemas.agent import AgentCreate, AgentDraftUpdate, AgentRead
 from app.schemas.auth import (
     PasswordResetRead,
     SignupRequestApprove,
@@ -55,9 +56,10 @@ from app.schemas.tool import (
     ToolTestResult,
     ToolUpdate,
 )
-from app.services.publish_service import PublishService
+from app.services import release_models
 from app.services.agent_service import AgentService
 from app.services.model_profile_service import ModelProfileService
+from app.services.publish_service import PublishService
 from app.services.signup_request_service import SignupRequestService
 from app.services.system_settings_service import SystemSettingsService
 from app.services.tool_service import ToolService
@@ -497,11 +499,26 @@ async def delete_admin_agent(
     return await AgentService(session).archive_agent(admin, agent_id, get_request_id(request))
 
 
+@router.get("/assignees")
+async def list_assignees(session: AsyncSession = Depends(get_session), _user: User = Depends(require_operator)):
+    rows = await session.execute(select(User.id, User.display_name, User.role)
+        .where(User.role.in_(OPERATION_ROLES), User.status == "active").order_by(User.display_name))
+    return [dict(row) for row in rows.mappings()]
+
+
+@router.get("/review-labels")
+async def review_labels(session: AsyncSession = Depends(get_session), _user: User = Depends(require_operator)):
+    rows = await session.execute(select(AgentVersion.id, Agent.name, AgentVersion.version_number, User.display_name)
+        .select_from(PublishRequest).join(AgentVersion, AgentVersion.id == PublishRequest.agent_version_id)
+        .join(Agent, Agent.id == PublishRequest.agent_id).join(User, User.id == PublishRequest.requested_by))
+    return {vid: {"label": f"{name} v{number}", "requester": person} for vid, name, number, person in rows}
+
+
 @router.get("/publish-requests", response_model=list[PublishRequestRead])
 async def list_publish_requests(
     status: str | None = None,
     session: AsyncSession = Depends(get_session),
-    _admin: User = Depends(require_admin),
+    _admin: User = Depends(require_operator),
 ) -> list[PublishRequest]:
     return await AgentRepository(session).list_publish_requests(status)
 
@@ -510,7 +527,7 @@ async def list_publish_requests(
 async def get_publish_request(
     request_id: str,
     session: AsyncSession = Depends(get_session),
-    _admin: User = Depends(require_admin),
+    _admin: User = Depends(require_operator),
 ) -> PublishRequestDetail:
     publish_request = await session.get(PublishRequest, request_id)
     if publish_request is None:
@@ -518,6 +535,7 @@ async def get_publish_request(
     agent = await session.scalar(
         select(Agent)
         .where(Agent.id == publish_request.agent_id)
+        .execution_options(populate_existing=True)
         .options(
             selectinload(Agent.versions).selectinload(AgentVersion.prompt_assets),
             selectinload(Agent.versions)
@@ -532,11 +550,41 @@ async def get_publish_request(
             )
         ).all()
     )
+    review_agent = AgentRead.model_validate(agent)
+    if _admin.role == "operator":
+        allowed = {publish_request.agent_version_id, agent.current_published_version_id}
+        review_agent.versions = [v for v in review_agent.versions if v.id in allowed]
     return PublishRequestDetail(
         request=PublishRequestRead.model_validate(publish_request),
-        agent=AgentRead.model_validate(agent),
+        agent=review_agent,
         guardrail_reports=[GuardrailReportRead.model_validate(report) for report in reports],
     )
+
+
+ReleaseSession = Annotated[AsyncSession, Depends(get_session)]
+ReleaseAdmin = Annotated[User, Depends(require_admin)]
+
+
+class BatchReview(ReviewRequest):
+    ids: list[str]
+
+
+@router.post("/publish-requests/approve-batch", response_model=list[PublishRequestRead])
+async def approve_batch(payload: BatchReview, request: Request, session: ReleaseSession, admin: Annotated[User, Depends(require_operator)]):
+    return await PublishService(session).approve_many(admin, payload.ids, payload.comment, get_request_id(request))
+
+
+@router.get("/release-models")
+async def release_pins(session: ReleaseSession, admin: ReleaseAdmin):
+    return await release_models.current_pins(session)
+
+
+@router.put("/release-models")
+async def change_release_models(
+    payload: release_models.Change, request: Request, session: ReleaseSession, admin: ReleaseAdmin
+):
+    await release_models.change(session, admin, payload, get_request_id(request))
+    return {"changed": len(payload.versions)}
 
 
 @router.post("/publish-requests/{request_id}/approve", response_model=PublishRequestRead)
@@ -545,7 +593,7 @@ async def approve_publish_request(
     payload: ReviewRequest,
     request: Request,
     session: AsyncSession = Depends(get_session),
-    admin: User = Depends(require_admin),
+    admin: User = Depends(require_operator),
 ) -> PublishRequest:
     return await PublishService(session).approve(admin, request_id, payload.comment, get_request_id(request))
 
@@ -556,7 +604,7 @@ async def reject_publish_request(
     payload: ReviewRequest,
     request: Request,
     session: AsyncSession = Depends(get_session),
-    admin: User = Depends(require_admin),
+    admin: User = Depends(require_operator),
 ) -> PublishRequest:
     return await PublishService(session).reject(admin, request_id, payload.comment, get_request_id(request))
 

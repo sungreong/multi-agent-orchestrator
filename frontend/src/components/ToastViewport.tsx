@@ -34,7 +34,7 @@ export function ToastViewport() {
 
   return (
     <div
-      className="pointer-events-none fixed right-4 top-4 z-50 grid w-[min(24rem,calc(100vw-2rem))] gap-2"
+      className="pointer-events-none fixed right-4 top-[6.5rem] z-50 md:top-4 grid w-[min(24rem,calc(100vw-2rem))] gap-2"
       aria-live="polite"
       aria-atomic="true"
     >

@@ -1,3 +1,4 @@
+import type { User as Account } from "../../types/domain";
 import { CheckCircle2, KeyRound, Save, Search, Trash2, UserPlus, XCircle } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { PaginationControls } from "../PaginationControls";
@@ -7,7 +8,7 @@ import type { SignupRequest, User } from "../../types/domain";
 
 type SignupApprovalPayload = {
   display_name?: string;
-  role: "user" | "admin";
+  role: Account["role"];
   department?: string | null;
   comment?: string;
 };
@@ -18,16 +19,16 @@ type Props = {
   selectedUserId: string | null;
   email: string;
   name: string;
-  role: "user" | "admin";
+  role: Account["role"];
   department: string;
   onSelect: (id: string) => void;
   onNew: () => void;
   onEmailChange: (value: string) => void;
   onNameChange: (value: string) => void;
-  onRoleChange: (value: "user" | "admin") => void;
+  onRoleChange: (value: Account["role"]) => void;
   onDepartmentChange: (value: string) => void;
   onSave: () => void;
-  onToggleRole: (id: string, role: "user" | "admin") => void;
+  onToggleRole: (id: string, role: Account["role"]) => void;
   onToggleStatus: (id: string, status: "active" | "inactive") => void;
   onDelete: (id: string) => void;
   onPasswordReset: (id: string) => void;
@@ -60,11 +61,11 @@ export function AdminUsersPanel({
   const [view, setView] = useState<"users" | "requests">("users");
   const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null);
   const [requestName, setRequestName] = useState("");
-  const [requestRole, setRequestRole] = useState<"user" | "admin">("user");
+  const [requestRole, setRequestRole] = useState<Account["role"]>("user");
   const [requestDepartment, setRequestDepartment] = useState("");
   const [requestComment, setRequestComment] = useState("");
   const [userQuery, setUserQuery] = useState("");
-  const [userRoleFilter, setUserRoleFilter] = useState<"" | "user" | "admin">("");
+  const [userRoleFilter, setUserRoleFilter] = useState<"" | Account["role"]>("");
   const [userStatusFilter, setUserStatusFilter] = useState<"" | "active" | "inactive">("");
   const [requestQuery, setRequestQuery] = useState("");
   const [requestStatusFilter, setRequestStatusFilter] = useState<"" | SignupRequest["status"]>("");
@@ -173,10 +174,10 @@ export function AdminUsersPanel({
                   onChange={(event) => setUserQuery(event.target.value)}
                 />
               </label>
-              <select className="input" value={userRoleFilter} onChange={(event) => setUserRoleFilter(event.target.value as "" | "user" | "admin")}>
+              <select className="input" value={userRoleFilter} onChange={(event) => setUserRoleFilter(event.target.value as "" | Account["role"])}>
                 <option value="">모든 권한</option>
-                <option value="user">user</option>
-                <option value="admin">admin</option>
+                <option value="user">일반 사용자</option>
+                <option value="operator">운영자</option><option value="admin">관리자</option>
               </select>
               <select className="input" value={userStatusFilter} onChange={(event) => setUserStatusFilter(event.target.value as "" | "active" | "inactive")}>
                 <option value="">모든 상태</option>
@@ -219,9 +220,9 @@ export function AdminUsersPanel({
                         <div className="max-w-72 truncate text-xs text-slate-500">{user.email}</div>
                       </td>
                       <td className="px-3 py-2">
-                        <select className="input h-9 min-w-28 text-xs" value={user.role} onChange={(e) => onToggleRole(user.id, e.target.value as "user" | "admin")}>
-                          <option value="user">user</option>
-                          <option value="admin">admin</option>
+                        <select className="input h-9 min-w-28 text-xs" value={user.role} onChange={(e) => onToggleRole(user.id, e.target.value as Account["role"])}>
+                          <option value="user">일반 사용자</option>
+                          <option value="operator">운영자</option><option value="admin">관리자</option>
                         </select>
                       </td>
                       <td className="max-w-36 truncate px-3 py-2 text-slate-600">{user.department || "-"}</td>
@@ -260,9 +261,9 @@ export function AdminUsersPanel({
                     <StatusBadge tone={statusTone(user.status)}>{user.status}</StatusBadge>
                   </div>
                   <div className="mt-3 grid grid-cols-2 gap-2">
-                    <select className="input h-9 text-xs" value={user.role} onChange={(e) => onToggleRole(user.id, e.target.value as "user" | "admin")}>
-                      <option value="user">user</option>
-                      <option value="admin">admin</option>
+                    <select className="input h-9 text-xs" value={user.role} onChange={(e) => onToggleRole(user.id, e.target.value as Account["role"])}>
+                      <option value="user">일반 사용자</option>
+                      <option value="operator">운영자</option><option value="admin">관리자</option>
                     </select>
                     <button className="button h-9 text-xs" onClick={() => onToggleStatus(user.id, user.status)}>
                       {user.status === "active" ? "비활성화" : "재활성화"}
@@ -314,9 +315,9 @@ export function AdminUsersPanel({
               </Field>
               <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-1 2xl:grid-cols-2">
                 <Field label="권한">
-                  <select className="input" value={role} onChange={(e) => onRoleChange(e.target.value as "user" | "admin")}>
-                    <option value="user">user</option>
-                    <option value="admin">admin</option>
+                  <select className="input" value={role} onChange={(e) => onRoleChange(e.target.value as Account["role"])}>
+                    <option value="user">일반 사용자</option>
+                    <option value="operator">운영자</option><option value="admin">관리자</option>
                   </select>
                 </Field>
                 <Field label="부서">
@@ -456,9 +457,9 @@ export function AdminUsersPanel({
                 </Field>
                 <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-1 2xl:grid-cols-2">
                   <Field label="권한">
-                    <select className="input" disabled={!canReviewSelectedRequest} value={requestRole} onChange={(e) => setRequestRole(e.target.value as "user" | "admin")}>
-                      <option value="user">user</option>
-                      <option value="admin">admin</option>
+                    <select className="input" disabled={!canReviewSelectedRequest} value={requestRole} onChange={(e) => setRequestRole(e.target.value as Account["role"])}>
+                      <option value="user">일반 사용자</option>
+                      <option value="operator">운영자</option><option value="admin">관리자</option>
                     </select>
                   </Field>
                   <Field label="부서">

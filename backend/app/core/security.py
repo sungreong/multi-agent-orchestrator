@@ -74,6 +74,15 @@ async def get_current_user(
     return user
 
 
+OPERATION_ROLES = frozenset({"operator", "admin"})
+
+
+async def require_operator(user: Annotated[User, Depends(get_current_user)]) -> User:
+    if user.role not in OPERATION_ROLES:
+        raise ApiError("forbidden", "Operator role required", status.HTTP_403_FORBIDDEN)
+    return user
+
+
 async def require_admin(user: Annotated[User, Depends(get_current_user)]) -> User:
     if user.role != "admin":
         raise ApiError("forbidden", "Admin role required", status.HTTP_403_FORBIDDEN)

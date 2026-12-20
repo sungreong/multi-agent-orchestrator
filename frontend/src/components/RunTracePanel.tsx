@@ -354,6 +354,8 @@ function stepLabel(stepType: string) {
     router: "라우터",
     worker: "작업 에이전트",
     single_worker: "단일 에이전트",
+    template_finalizer: "협업 결과 정리",
+    decision_finalizer: "투표·심사 결과 확인",
     synthesizer: "응답 통합",
     output_guardrail: "출력 가드레일",
     persist_result: "결과 저장",

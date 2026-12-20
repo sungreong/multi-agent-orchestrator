@@ -29,7 +29,8 @@ def upgrade() -> None:
             "UPDATE tools SET execution_strategy = 'host_context' "
             "WHERE tool_type IN ('rag', 'grep')"
         )
-        op.alter_column("tools", "execution_strategy", server_default=None)
+        with op.batch_alter_table("tools") as batch:
+            batch.alter_column("execution_strategy", server_default=None)
 
 
 def downgrade() -> None:

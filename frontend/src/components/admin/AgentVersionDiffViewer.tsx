@@ -1,3 +1,5 @@
+import { useQuery } from "@tanstack/react-query";
+import { apiFetch } from "../../api/client";
 import { FileDiff, FileText, Minus, Plus, Rows3 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type { Agent, AgentVersion } from "../../types/domain";
@@ -15,11 +17,30 @@ type Props = {
   reviewVersion: AgentVersion;
 };
 
-export function AgentVersionDiffViewer({ agent, reviewVersion }: Props) {
-  const previousVersion = useMemo(
-    () => resolvePreviousPublishVersion(agent, reviewVersion),
-    [agent, reviewVersion],
+async function fullVersion(version: AgentVersion) {
+  const content = await apiFetch<{ system_prompt: string; documents: Record<string, string> }>(
+    `/api/agents/${version.agent_id}/versions/${version.id}/release-content`,
   );
+  return { ...version, system_prompt: content.system_prompt, prompt_assets: version.prompt_assets.map(
+    asset => ({ ...asset, content_text: content.documents[asset.id] ?? asset.content_text }),
+  ) };
+}
+
+export function AgentVersionDiffViewer({ agent, reviewVersion }: Props) {
+  const previous = resolvePreviousPublishVersion(agent, reviewVersion);
+  const diff = useQuery({
+    queryKey: ["release-content", agent.id, reviewVersion.id, previous?.id, reviewVersion.updated_at,
+      reviewVersion.prompt_assets.map(a => [a.id, a.checksum, a.usage_mode, a.document_meta])],
+    queryFn: async () => Promise.all([fullVersion(reviewVersion), previous ? fullVersion(previous) : undefined]),
+    staleTime: 30_000, retry: 1,
+  });
+  if (diff.isError) return <p role="alert" className="p-3 text-sm">원문을 불러오지 못했습니다.
+    <button className="button ml-2" onClick={() => void diff.refetch()}>다시 시도</button></p>;
+  if (!diff.data) return <p role="status" className="p-3 text-sm">배포 변경 내역을 확인하고 있습니다.</p>;
+  return <FullDiff agent={agent} reviewVersion={diff.data[0]} previousVersion={diff.data[1]}/>;
+}
+
+function FullDiff({ agent, reviewVersion, previousVersion }: Props & { previousVersion?: AgentVersion }) {
   const diff = useMemo(
     () => buildAgentVersionDiff(agent, reviewVersion, previousVersion),
     [agent, previousVersion, reviewVersion],
@@ -36,11 +57,11 @@ export function AgentVersionDiffViewer({ agent, reviewVersion }: Props) {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="inline-flex items-center gap-2 font-semibold text-slate-950">
-            <FileDiff size={16} /> 배포 변경 diff
+            <FileDiff size={16} /> 배포 변경 내역
           </div>
           <p className="mt-1 text-xs text-slate-500">
             {previousVersion
-              ? `이전 운영 v${previousVersion.version_number}에서 검토 v${reviewVersion.version_number}로 바뀐 항목입니다.`
+              ? `기준 v${previousVersion.version_number} → ${reviewVersion.lifecycle_status === "draft" ? "초안 " : ""}v${reviewVersion.version_number}`
               : "이 에이전트의 첫 배포라 모든 구성 파일이 신규 항목으로 표시됩니다."}
           </p>
         </div>
@@ -57,6 +78,13 @@ export function AgentVersionDiffViewer({ agent, reviewVersion }: Props) {
         </div>
       </div>
 
+      {["release_note", "review_comment"].map(field => {
+        const text = reviewVersion.runtime_config_json?.[field];
+        return typeof text === "string" && text.trim() && reviewVersion.lifecycle_status !== "draft"
+          ? <p className="mt-2 whitespace-pre-wrap break-words text-sm" key={field}>
+            <strong>{field === "release_note" ? "요청 메모" : "운영자 의견"}</strong> · {text}
+          </p> : null;
+      })}
       <div className="mt-3 grid gap-2 border-y border-slate-200 py-2 text-xs text-slate-500 sm:grid-cols-4">
         <Metric label="수정" value={diff.modifiedCount} />
         <Metric label="추가" value={diff.addedCount} />

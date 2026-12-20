@@ -1,4 +1,7 @@
+import { storeCreation } from "../pages/studioCreation";
 import { create } from "zustand";
+import { useSelectedAgentsStore } from "./selectedAgentsStore";
+import { useToastStore } from "./toastStore";
 import type { User } from "../types/domain";
 
 type AuthState = {
@@ -25,6 +28,9 @@ export const useAuthStore = create<AuthState>((set) => ({
     set({ token, user });
   },
   logout: () => {
+    storeCreation(useAuthStore.getState().user?.id, null);
+    useSelectedAgentsStore.setState(useSelectedAgentsStore.getInitialState());
+    useToastStore.getState().clear();
     getStorage()?.removeItem("access_token");
     getStorage()?.removeItem("user");
     set({ token: null, user: null });

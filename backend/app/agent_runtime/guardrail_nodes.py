@@ -9,7 +9,9 @@ from app.services.guardrail_service import GuardrailService
 
 def input_guardrail(state: RuntimeState) -> dict:
     emit_runtime_event("step.started", {"step": "input_guardrail"}, state=state, node="input_guardrail")
-    result = GuardrailService().evaluate_text(state["input_message"], target_type="runtime_input")
+    assignments = state.get("runtime_settings", {}).get("agent_assignments") or []
+    text = "\n".join([state["input_message"], *(row["task"] for row in assignments if row.get("task"))])
+    result = GuardrailService().evaluate_text(text, target_type="runtime_input")
     emit_runtime_event(
         "guardrail.checked",
         {"stage": "input", "is_blocking": result.is_blocking, "checks": result.to_checks()},

@@ -6,11 +6,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent_runtime.events import stream_runtime_events
 from app.core.database import get_session
-from app.core.errors import register_exception_handlers
+from app.core.errors import ApiError, register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.security import require_internal_token
+from app.models.run import AgentRun
 from app.schemas.runtime import RuntimeRunRequest
-
+from app.services.run_lifecycle import end_unfinished_run
 
 SSE_HEADERS = {
     "Cache-Control": "no-cache",
@@ -46,8 +47,14 @@ def create_runtime_app() -> FastAPI:
     async def cancel_run(
         run_id: str,
         _internal: None = Depends(require_internal_token),
+        session: AsyncSession = Depends(get_session),
     ) -> dict[str, str]:
-        return {"run_id": run_id, "status": "cancel_requested"}
+        run = await session.get(AgentRun, run_id)
+        if run is None:
+            raise ApiError("not_found", "Run not found", 404)
+        await end_unfinished_run(session, run_id, run.user_id, "runtime_cancelled", cancel=True)
+        await session.refresh(run)
+        return {"run_id": run_id, "status": run.status}
 
     return app
 

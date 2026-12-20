@@ -3,17 +3,21 @@ from __future__ import annotations
 import hashlib
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette import status
 
 from app.core.config import get_settings
 from app.core.errors import ApiError
+from app.core.security import OPERATION_ROLES
 from app.models.agent import Agent, AgentVersion, PublishRequest
 from app.models.user import User
+from app.repositories.agent_repository import AgentRepository
 from app.schemas.agent import AgentCreate
-from app.services.audit_service import write_audit
+from app.services import agent_versions
 from app.services.agent_clone_service import AgentCloneService
+from app.services.audit_service import write_audit
+from app.services.document_revisions import lock_agent
 from app.services.guardrail_service import GuardrailService
 from app.services.model_profile_service import ModelProfileService
 from app.services.prompt_file_service import PromptFileService
@@ -26,14 +30,50 @@ class PublishService:
         self.session = session
 
     async def _get_request_parts(self, request_id: str) -> tuple[PublishRequest, Agent, AgentVersion]:
-        publish_request = await self.session.get(PublishRequest, request_id)
-        if publish_request is None:
-            raise ApiError("not_found", "Publish request not found", status.HTTP_404_NOT_FOUND)
-        agent = await self.session.get(Agent, publish_request.agent_id)
-        version = await self.session.get(AgentVersion, publish_request.agent_version_id)
-        if agent is None or version is None:
-            raise ApiError("not_found", "Publish request references missing data")
-        return publish_request, agent, version
+        agent_id = await self.session.scalar(select(PublishRequest.agent_id).where(PublishRequest.id == request_id))
+        if not agent_id:
+            raise ApiError("not_found", "배포 요청이 없습니다.", 404)
+        await lock_agent(self.session, agent_id)
+        request = await self.session.get(PublishRequest, request_id, populate_existing=True)
+        if not request or request.status != "pending":
+            raise ApiError("invalid_state", "이미 처리된 요청입니다.", 409)
+        agent = await self.session.get(Agent, agent_id, populate_existing=True)
+        version = await self.session.get(AgentVersion, request.agent_version_id, populate_existing=True)
+        if not agent or not version or version.agent_id != agent.id or version.lifecycle_status != "pending_review":
+            raise ApiError("invalid_state", "검토할 버전이 변경되었습니다.", 409)
+        return request, agent, version
+
+    async def _decide(self, reviewer, request, decision, comment):
+        if reviewer.id == request.requested_by:
+            raise ApiError("self_review", "본인이 요청한 배포는 다른 운영자가 검토해야 합니다.", 403)
+        active = await self.session.scalar(select(User.id).where(
+            User.id == reviewer.id, User.role.in_(OPERATION_ROLES), User.status == "active",
+        ))
+        if not active:
+            raise ApiError("forbidden", "활성 운영자 또는 관리자만 처리할 수 있습니다.", 403)
+        result = await self.session.execute(
+            update(PublishRequest).where(PublishRequest.id == request.id, PublishRequest.status == "pending")
+            .values(status=decision, reviewed_by=reviewer.id, review_comment=comment, reviewed_at=datetime.now(UTC))
+        )
+        if result.rowcount != 1:
+            raise ApiError("invalid_state", "이미 처리된 요청입니다.", 409)
+        await self.session.refresh(request)
+
+    async def queue_review(self, requester, agent, version, request_id):
+        review = PublishRequest(agent_id=agent.id, agent_version_id=version.id, requested_by=requester.id)
+        self.session.add(review)
+        await self.session.flush()
+        version.runtime_config_json = {
+            **(version.runtime_config_json or {}), "publish_request_id": review.id,
+            "release_status": "pending_review", "previous_published_version_id": agent.current_published_version_id,
+        }
+        await write_audit(
+            self.session, actor_user_id=requester.id, action="publish_request.created",
+            entity_type="publish_request", entity_id=review.id, request_id=request_id,
+            metadata={"agent_id": agent.id, "review_version_id": version.id,
+                      "release_note": version.runtime_config_json.get("release_note", "")},
+        )
+        return review
 
     async def create_official_agent(
         self,
@@ -58,8 +98,8 @@ class PublishService:
             name=payload.name,
             short_description=payload.short_description,
             long_description=payload.long_description,
-            visibility="official",
-            status="published",
+            visibility="private",
+            status="draft",
         )
         self.session.add(agent)
         await self.session.flush()
@@ -67,11 +107,10 @@ class PublishService:
             payload.model_provider,
             payload.model_name,
         )
-        published_at = datetime.now(UTC)
         version = AgentVersion(
             agent_id=agent.id,
             version_number=1,
-            lifecycle_status="published",
+            lifecycle_status="pending_review",
             system_prompt=prompt_preview,
             system_prompt_ref_id=prompt_ref_id,
             system_prompt_path=prompt_path,
@@ -83,11 +122,7 @@ class PublishService:
                 "example_questions": payload.example_questions[:3],
                 "agent_identity": agent_identity_snapshot(agent),
                 "release_note": "초기 공식 등록",
-                "release_status": "published",
-                "published_at": published_at.isoformat(),
-                "published_by_user_id": admin.id,
-                "previous_published_version_id": None,
-                "publish_request_id": None,
+                "search_mode": payload.search_mode,
             },
         )
         self.session.add(version)
@@ -97,7 +132,7 @@ class PublishService:
                 admin, version, payload.tool_ids, request_id, commit=False
             )
             await self.session.flush()
-        agent.current_published_version_id = version.id
+        await self.queue_review(admin, agent, version, request_id)
         draft_version = await AgentCloneService(self.session).ensure_draft_from_version(
             admin,
             agent,
@@ -121,21 +156,37 @@ class PublishService:
         await self.session.commit()
         return agent
 
+    async def approve_many(self, admin: User, ids: list[str], comment: str, request_id: str):
+        if not 1 <= len(ids) <= 50 or len(set(ids)) != len(ids):
+            raise ApiError("invalid_batch", "중복 없이 최대 50건을 선택하세요.", 422)
+        try:
+            approved = [await self._approve(admin, key, comment, request_id) for key in sorted(ids)]
+            await self.session.commit()
+            return approved
+        except Exception:
+            await self.session.rollback()
+            raise
+
     async def approve(self, admin: User, publish_request_id: str, comment: str, request_id: str) -> PublishRequest:
-        if admin.role != "admin":
-            raise ApiError("forbidden", "Admin role required")
+        result = await self._approve(admin, publish_request_id, comment, request_id)
+        await self.session.commit()
+        return result
+
+    async def _approve(self, admin: User, publish_request_id: str, comment: str, request_id: str) -> PublishRequest:
+        if admin.role not in OPERATION_ROLES:
+            raise ApiError("forbidden", "Operator role required")
         publish_request, agent, version = await self._get_request_parts(publish_request_id)
-        if publish_request.status != "pending":
-            raise ApiError("invalid_state", "Only pending requests can be approved")
+        config = version.runtime_config_json or {}
+        if agent.status == "archived" or config.get("previous_published_version_id") != agent.current_published_version_id:
+            raise ApiError("stale_release", "운영 버전이 변경되었습니다. 변경 사항을 확인하고 다시 요청하세요.", 409)
+        if config.get("publish_request_id") != publish_request.id:
+            raise ApiError("invalid_state", "요청에 연결된 검토 버전이 아닙니다.", 409)
         previous_published_version_id = agent.current_published_version_id
         before = {
             "publish_request": self._publish_request_snapshot(publish_request),
             "agent": self._agent_snapshot(agent, version),
         }
-        publish_request.status = "approved"
-        publish_request.reviewed_by = admin.id
-        publish_request.review_comment = comment
-        publish_request.reviewed_at = datetime.now(UTC)
+        await self._decide(admin, publish_request, "approved", comment)
         version.lifecycle_status = "published"
         version_runtime_config = dict(version.runtime_config_json or {})
         version_runtime_config["previous_published_version_id"] = (
@@ -187,21 +238,19 @@ class PublishService:
                 "previous_published_version_id": previous_published_version_id,
             },
         )
-        await self.session.commit()
+        await self.session.flush()
         return publish_request
 
     async def reject(self, admin: User, publish_request_id: str, comment: str, request_id: str) -> PublishRequest:
-        if admin.role != "admin":
-            raise ApiError("forbidden", "Admin role required")
+        if admin.role not in OPERATION_ROLES:
+            raise ApiError("forbidden", "Operator role required")
         publish_request, _agent, version = await self._get_request_parts(publish_request_id)
-        if publish_request.status != "pending":
-            raise ApiError("invalid_state", "Only pending requests can be rejected")
         before = self._publish_request_snapshot(publish_request)
-        publish_request.status = "rejected"
-        publish_request.reviewed_by = admin.id
-        publish_request.review_comment = comment
-        publish_request.reviewed_at = datetime.now(UTC)
+        await self._decide(admin, publish_request, "rejected", comment)
         version.lifecycle_status = "rejected"
+        version.runtime_config_json = {
+            **version.runtime_config_json, "release_status": "rejected", "review_comment": comment,
+        }
         await write_audit(
             self.session,
             actor_user_id=admin.id,
@@ -221,7 +270,8 @@ class PublishService:
     async def disable_agent(self, admin: User, agent_id: str, request_id: str) -> Agent:
         if admin.role != "admin":
             raise ApiError("forbidden", "Admin role required")
-        agent = await self.session.get(Agent, agent_id)
+        await lock_agent(self.session, agent_id)
+        agent = await self.session.get(Agent, agent_id, populate_existing=True)
         if agent is None:
             raise ApiError("not_found", "Agent not found", status.HTTP_404_NOT_FOUND)
         published_version = (
@@ -268,7 +318,8 @@ class PublishService:
     async def reactivate_agent(self, admin: User, agent_id: str, request_id: str) -> Agent:
         if admin.role != "admin":
             raise ApiError("forbidden", "Admin role required")
-        agent = await self.session.get(Agent, agent_id)
+        await lock_agent(self.session, agent_id)
+        agent = await self.session.get(Agent, agent_id, populate_existing=True)
         if agent is None:
             raise ApiError("not_found", "Agent not found", status.HTTP_404_NOT_FOUND)
         if agent.status == "archived":
@@ -289,29 +340,22 @@ class PublishService:
                 "Agent does not have a disabled Hub version to reactivate",
                 status.HTTP_409_CONFLICT,
             )
-        before = self._agent_snapshot(agent, version)
-        version.lifecycle_status = "published"
-        agent.visibility = "official"
-        agent.status = "published"
-        agent.current_published_version_id = version.id
-        await write_audit(
-            self.session,
-            actor_user_id=admin.id,
-            action="agent.reactivated",
-            entity_type="agent",
-            entity_id=agent.id,
-            request_id=request_id,
-            metadata={
-                "before": before,
-                "after": self._agent_snapshot(agent, version),
-                "changed_fields": [
-                    "status",
-                    "visibility",
-                    "current_published_version_id",
-                    "published_version.lifecycle_status",
-                ],
-            },
+        pending = await self.session.scalar(select(PublishRequest.id).where(
+            PublishRequest.agent_id == agent.id, PublishRequest.status == "pending",
+        ))
+        if pending:
+            raise ApiError("publish_request_pending", "이미 검토 중인 배포 요청이 있습니다.", 409)
+        agent = await AgentRepository(self.session).get_agent(agent_id)
+        version = next(v for v in agent.versions if v.id == version.id)
+        review, _ = await agent_versions.copy_version_for_publish_review(
+            self.session, agent, version, request_id, f"비활성 v{version.version_number} 재개 요청",
+            PromptFileService().read_version_system_prompt(version),
         )
+        review.runtime_config_json = {
+            **review.runtime_config_json, "reactivated_from": version.id,
+            "agent_identity": agent_versions.version_identity(version) or agent_identity_snapshot(agent),
+        }
+        await self.queue_review(admin, agent, review, request_id)
         await self.session.commit()
         return agent
 

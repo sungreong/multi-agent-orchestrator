@@ -1,19 +1,12 @@
-import {
-  BadgeCheck,
-  Bot,
-  BookOpenText,
-  ClipboardCheck,
-  LayoutDashboard,
-  Settings2,
-  SlidersHorizontal,
-  Users,
-  Wrench,
-} from "lucide-react";
+import { useAuthStore } from "../stores/authStore";
+import { OperatorOverview } from "../components/OperatorOverview";
+import type { User as Account } from "../types/domain";
+import { refreshReleases, reviewRelease } from "../components/admin/releaseReview";
+import { currentRoute, initialNavigation, navigate, type AdminTab } from "../app/workspaceNavigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { streamPost } from "../api/client";
+import { runStudioTest } from "../api/workspaceRuns";
 import {
-  approvePublishRequest,
   approveSignupRequest,
   createAdminTool,
   createAdminUser,
@@ -35,7 +28,6 @@ import {
   listPublishRequests,
   reactivateAdminUser,
   reactivateOfficialAgent,
-  rejectPublishRequest,
   rejectSignupRequest,
   requestAdminPasswordReset,
   updateAdminTool,
@@ -61,43 +53,35 @@ import {
 } from "../components/admin/toolTestCaseDrafts";
 import { useToolAuthoringAssist } from "../components/admin/useToolAuthoringAssist";
 import { useToolTestRunner } from "../components/admin/useToolTestRunner";
+import { ReleaseModels } from "../components/admin/ReleaseModels";
 import { ModelProfilePanel } from "../components/ModelProfilePanel";
 import { getDraftVersion } from "./agentBuilderUtils";
 import { useToastStore } from "../stores/toastStore";
 import type { AgentCard, ToolExecutionStrategy } from "../types/domain";
 
-type AdminTab = "dashboard" | "users" | "tools" | "models" | "settings" | "guides" | "agents" | "catalog" | "publish";
 type StudioFocusTab = "settings" | "documents" | "tools" | "test";
-type Props = { onOpenStudioDraft?: (agentId: string, detailTab?: StudioFocusTab) => void };
+type Props = {
+  activeAdminTab: AdminTab;
+  setActiveAdminTab: (tab: AdminTab) => void;
+  onOpenStudioDraft?: (agentId: string, detailTab?: StudioFocusTab) => void };
 
-const adminTabs = [
-  { id: "dashboard", label: "운영", icon: LayoutDashboard },
-  { id: "users", label: "사용자", icon: Users },
-  { id: "tools", label: "Tools", icon: Wrench },
-  { id: "models", label: "Models", icon: SlidersHorizontal },
-  { id: "settings", label: "설정", icon: Settings2 },
-  { id: "guides", label: "도움말", icon: BookOpenText },
-  { id: "agents", label: "공식 Agent", icon: Bot },
-  { id: "catalog", label: "공개 Hub", icon: BadgeCheck },
-  { id: "publish", label: "배포 검토", icon: ClipboardCheck },
-] as const;
 const ADMIN_QUERY_STALE_MS = 30_000;
 
-export function AdminPublishRequestsPage({ onOpenStudioDraft }: Props) {
+export function AdminPublishRequestsPage({ onOpenStudioDraft, activeAdminTab, setActiveAdminTab }: Props) {
+  const system = useAuthStore(s => s.user?.role === "admin");
   const queryClient = useQueryClient();
   const showToast = useToastStore((state) => state.show);
-  const [activeAdminTab, setActiveAdminTab] = useState<AdminTab>("dashboard");
   const { data: publishRequests = [] } = useQuery({ queryKey: ["publish-requests"], queryFn: listPublishRequests, staleTime: ADMIN_QUERY_STALE_MS });
-  const { data: users = [] } = useQuery({ queryKey: ["admin-users"], queryFn: listAdminUsers, staleTime: ADMIN_QUERY_STALE_MS });
-  const { data: signupRequests = [] } = useQuery({ queryKey: ["admin-signup-requests"], queryFn: () => listAdminSignupRequests(), staleTime: ADMIN_QUERY_STALE_MS });
-  const { data: tools = [] } = useQuery({ queryKey: ["admin-tools"], queryFn: listAdminTools, staleTime: ADMIN_QUERY_STALE_MS });
+  const { data: users = [] } = useQuery({ enabled: system, queryKey: ["admin-users"], queryFn: listAdminUsers, staleTime: ADMIN_QUERY_STALE_MS });
+  const { data: signupRequests = [] } = useQuery({ enabled: system, queryKey: ["admin-signup-requests"], queryFn: () => listAdminSignupRequests(), refetchInterval: activeAdminTab === "users" ? 30000 : false, staleTime: ADMIN_QUERY_STALE_MS });
+  const { data: tools = [] } = useQuery({ enabled: system, queryKey: ["admin-tools"], queryFn: listAdminTools, staleTime: ADMIN_QUERY_STALE_MS });
   const { data: toolRuntimeInfo } = useQuery({
     queryKey: ["admin-tool-runtime-info"],
     queryFn: getToolRuntimeInfo,
     enabled: activeAdminTab === "tools",
     staleTime: ADMIN_QUERY_STALE_MS,
   });
-  const { data: adminAgents = [] } = useQuery({ queryKey: ["admin-agents"], queryFn: listAdminAgents, staleTime: ADMIN_QUERY_STALE_MS });
+  const { data: adminAgents = [] } = useQuery({ enabled: system, queryKey: ["admin-agents"], queryFn: listAdminAgents, staleTime: ADMIN_QUERY_STALE_MS });
   const { data: officialAgents = [] } = useQuery({ queryKey: ["hub-agents"], queryFn: listHubAgents, staleTime: ADMIN_QUERY_STALE_MS });
   const [showAgentDbRows, setShowAgentDbRows] = useState(false);
   const { data: agentDbRows = [], refetch: refetchAgentDbRows } = useQuery({
@@ -110,7 +94,7 @@ export function AdminPublishRequestsPage({ onOpenStudioDraft }: Props) {
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
   const [newUserEmail, setNewUserEmail] = useState("new.user@example.com");
   const [newUserName, setNewUserName] = useState("New User");
-  const [newUserRole, setNewUserRole] = useState<"user" | "admin">("user");
+  const [newUserRole, setNewUserRole] = useState<Account["role"]>("user");
   const [newUserDepartment, setNewUserDepartment] = useState("Product");
 
   const [selectedToolId, setSelectedToolId] = useState<string | null>(null);
@@ -153,7 +137,8 @@ export function AdminPublishRequestsPage({ onOpenStudioDraft }: Props) {
   const { data: detail } = useQuery({
     queryKey: ["publish-request", selectedId],
     queryFn: () => getPublishRequest(selectedId!),
-    enabled: Boolean(selectedId),
+    enabled: activeAdminTab === "publish" && Boolean(selectedId),
+    refetchInterval: activeAdminTab === "publish" ? 30000 : false,
   });
   const reviewVersion = detail?.agent.versions.find((version) => version.id === detail.request.agent_version_id);
   const selectedUser = users.find((user) => user.id === selectedUserId);
@@ -302,17 +287,11 @@ function toolValidationKey(scriptCode: string) {
     setNewUserRole("user");
     setNewUserDepartment("Product");
   }
-  async function review(action: "approve" | "reject") {
-    if (!selectedId) return;
-    await withToast(action === "approve" ? "게시 요청 승인됨" : "게시 요청 반려됨", async () => {
-      if (action === "approve") {
-        await approvePublishRequest(selectedId, "Approved for MVP catalog.");
-      } else {
-        await rejectPublishRequest(selectedId, "Rejected by admin review.");
-      }
-      await queryClient.invalidateQueries({ queryKey: ["publish-requests"] });
-      await queryClient.invalidateQueries({ queryKey: ["publish-request", selectedId] });
-    });
+  async function review(action: "approve" | "reject", comment: string) {
+    if (!selectedId || detail?.request.id !== selectedId || detail.request.status !== "pending" || !reviewVersion) return;
+    if (action === "approve" && !window.confirm("검토한 버전 v" + reviewVersion.version_number + "을 승인하고 운영에 배포할까요?")) return;
+    await withToast(action === "approve" ? "운영 배포 완료" : "배포 요청 반려됨",
+      () => reviewRelease(queryClient, detail, action, comment));
   }
 
   async function saveUser() {
@@ -336,7 +315,7 @@ function toolValidationKey(scriptCode: string) {
     });
   }
 
-  async function toggleUserRole(userId: string, role: "user" | "admin") {
+  async function toggleUserRole(userId: string, role: Account["role"]) {
     await withToast("사용자 권한 변경됨", async () => {
       await updateAdminUser(userId, { role });
       await queryClient.invalidateQueries({ queryKey: ["admin-users"] });
@@ -374,7 +353,7 @@ function toolValidationKey(scriptCode: string) {
     requestId: string,
     payload: {
       display_name?: string;
-      role: "user" | "admin";
+      role: Account["role"];
       department?: string | null;
       comment?: string;
     },
@@ -550,7 +529,7 @@ function toolValidationKey(scriptCode: string) {
       await openStudioDraft(selectedAdminAgentId);
       return;
     }
-    await withToast("공식 에이전트 등록됨", async () => {
+    await withToast("등록 요청 완료 · 다른 운영자가 승인하면 배포됩니다", async () => {
       const agent = await createOfficialAgent({
         name: adminAgentName,
         short_description: adminAgentDescription,
@@ -564,8 +543,7 @@ function toolValidationKey(scriptCode: string) {
       });
       setSelectedAdminAgentId(agent.id);
       setTestAgentId(agent.id);
-      await queryClient.invalidateQueries({ queryKey: ["admin-agents"] });
-      await queryClient.invalidateQueries({ queryKey: ["hub-agents"] });
+      await refreshReleases(queryClient);
       await queryClient.invalidateQueries({ queryKey: ["tools"] });
     });
   }
@@ -636,10 +614,9 @@ function toolValidationKey(scriptCode: string) {
     if (reactivatingAgentId) return;
     setReactivatingAgentId(agentId);
     try {
-      await withToast("공식 에이전트 Hub 재개됨", async () => {
+      await withToast("재개 요청 완료 · 다른 운영자의 승인을 기다립니다", async () => {
         await reactivateOfficialAgent(agentId);
-        await queryClient.invalidateQueries({ queryKey: ["hub-agents"] });
-        await queryClient.invalidateQueries({ queryKey: ["admin-agents"] });
+        await refreshReleases(queryClient);
       });
     } finally {
       setReactivatingAgentId(null);
@@ -684,9 +661,7 @@ function toolValidationKey(scriptCode: string) {
       }));
     };
     try {
-      await streamPost(
-        "/api/chat/runs/stream",
-        {
+      await runStudioTest({
           input_message: input,
           ...(versionId ? { selected_agent_version_ids: [versionId] } : { selected_agent_ids: [agentId] }),
           execution_mode: versionId ? "single_agent" : "all_selected_multi_agent",
@@ -740,85 +715,23 @@ function toolValidationKey(scriptCode: string) {
   }
 
   return (
-    <section className="grid gap-5">
-      <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(25rem,28rem)] xl:items-start">
-        <div>
-          <h2 className="text-2xl font-semibold tracking-normal text-slate-950">Admin Governance</h2>
-          <p className="mt-1 max-w-3xl text-sm text-slate-500">
-            운영 상태를 스캔하고 사용자, 도구, 모델, 에이전트, 배포 검토를 같은 콘솔에서 처리합니다.
-          </p>
+    <section className="grid min-w-0 grid-cols-1 gap-5">
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
+        <h1 className="text-xl font-semibold text-slate-950">
+          {currentRoute(navigate(initialNavigation, activeAdminTab))?.label}
+        </h1>
+        <div className="flex flex-wrap gap-2" aria-label="승인 대기">
+          <button className="button" onClick={() => setActiveAdminTab("publish")}>
+            배포 대기 <strong className={pendingReviewCount ? "text-indigo-700" : "text-slate-500"}>{pendingReviewCount}건</strong>
+          </button>
+          {system && <button className="button" onClick={() => setActiveAdminTab("users")}>
+            가입 대기 <strong className={pendingSignupCount ? "text-indigo-700" : "text-slate-500"}>{pendingSignupCount}건</strong>
+          </button>}
         </div>
-        <div className="admin-header-summary" aria-label="Admin status summary">
-          <button className="admin-header-stat" data-active={activeAdminTab === "users"} onClick={() => setActiveAdminTab("users")} type="button">
-            <span className="admin-header-stat__label">사용자</span>
-            <span className="admin-header-stat__value">{users.length}</span>
-            <span className="admin-header-stat__detail">{users.filter((user) => user.status === "active").length} 활성</span>
-          </button>
-          <button
-            className="admin-header-stat"
-            data-active={activeAdminTab === "users" && pendingSignupCount > 0}
-            data-state={pendingSignupCount ? "attention" : "idle"}
-            onClick={() => setActiveAdminTab("users")}
-            type="button"
-          >
-            <span className="admin-header-stat__label">가입 요청</span>
-            <span className="admin-header-stat__value">{pendingSignupCount}</span>
-            <span className="admin-header-stat__detail">대기</span>
-          </button>
-          <button className="admin-header-stat" data-active={activeAdminTab === "tools"} onClick={() => setActiveAdminTab("tools")} type="button">
-            <span className="admin-header-stat__label">도구</span>
-            <span className="admin-header-stat__value">{tools.length}</span>
-            <span className="admin-header-stat__detail">{tools.filter((tool) => tool.status === "active").length} 활성</span>
-          </button>
-          <button
-            className="admin-header-stat"
-            data-active={activeAdminTab === "publish"}
-            data-state={pendingReviewCount ? "attention" : "idle"}
-            onClick={() => setActiveAdminTab("publish")}
-            type="button"
-          >
-            <span className="admin-header-stat__label">검토</span>
-            <span className="admin-header-stat__value">{pendingReviewCount}</span>
-            <span className="admin-header-stat__detail">대기</span>
-          </button>
-        </div>
-      </div>
+      </header>
 
-      <div className="flex gap-1 overflow-x-auto border-b border-slate-200 pb-2" role="tablist" aria-label="Admin sections">
-        {adminTabs.map((item) => {
-          const Icon = item.icon;
-          const isActive = activeAdminTab === item.id;
-          return (
-            <button
-              key={item.id}
-              role="tab"
-              aria-selected={isActive}
-              className={`button h-10 shrink-0 px-3 ${isActive ? "button-primary" : "bg-transparent"}`}
-              onClick={() => setActiveAdminTab(item.id)}
-            >
-              <Icon size={16} /> {item.label}
-              {item.id === "users" && pendingSignupCount ? (
-                <span
-                  className={`ml-1 inline-flex h-5 min-w-5 items-center justify-center px-1 text-xs ${isActive ? "bg-white text-slate-900" : "bg-slate-900 text-white"}`}
-                  style={{ borderRadius: 999 }}
-                >
-                  {pendingSignupCount}
-                </span>
-              ) : null}
-              {item.id === "publish" && pendingReviewCount ? (
-                <span
-                  className={`ml-1 inline-flex h-5 min-w-5 items-center justify-center px-1 text-xs ${isActive ? "bg-white text-slate-900" : "bg-slate-900 text-white"}`}
-                  style={{ borderRadius: 999 }}
-                >
-                  {pendingReviewCount}
-                </span>
-              ) : null}
-            </button>
-          );
-        })}
-      </div>
-
-      {activeAdminTab === "dashboard" ? (
+      {activeAdminTab === "dashboard" && !system && <OperatorOverview/>}
+      {activeAdminTab === "dashboard" && system ? (
         <AdminDashboardPanel
           agents={adminAgents}
           debugRows={agentDbRows}
@@ -907,7 +820,7 @@ function toolValidationKey(scriptCode: string) {
           onToggleStatus={toggleToolStatus}
         />
       ) : null}
-      {activeAdminTab === "models" ? <ModelProfilePanel /> : null}
+      {activeAdminTab === "models" ? <><ModelProfilePanel /><ReleaseModels agents={adminAgents} /></> : null}
       {activeAdminTab === "settings" ? <AdminRuntimeSettingsPanel /> : null}
       {activeAdminTab === "guides" ? <AdminHelpGuidesPanel /> : null}
       {activeAdminTab === "agents" ? (
@@ -967,6 +880,8 @@ function toolValidationKey(scriptCode: string) {
       ) : null}
       {activeAdminTab === "publish" ? (
         <AdminPublishReviewPanel
+          agents={adminAgents}
+          users={users}
           requests={publishRequests}
           selectedId={selectedId}
           detail={detail}
