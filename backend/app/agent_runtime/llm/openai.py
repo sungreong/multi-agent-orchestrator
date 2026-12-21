@@ -23,6 +23,7 @@ class OpenAILLMClient:
         self.temperature = temperature
         self.max_output_tokens = max_output_tokens
         self.transport = transport
+        self.last_output_tokens: int | None = None  # provider-reported, when the stream includes usage
 
     async def generate(self, *, system_prompt: str, user_input: str, agent_name: str) -> str:
         chunks = [
@@ -69,6 +70,11 @@ class OpenAILLMClient:
                     if data == "[DONE]":
                         break
                     chunk = json.loads(data)
+                    usage = chunk.get("usage")
+                    if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int):
+                        self.last_output_tokens = usage["completion_tokens"]
+                    if not chunk.get("choices"):
+                        continue
                     delta = chunk.get("choices", [{}])[0].get("delta", {})
                     content = delta.get("content")
                     if content:

@@ -70,7 +70,12 @@ export function buildAgentVersionDiff(
 }
 
 export function resolvePreviousPublishVersion(agent: Agent, currentVersion: AgentVersion) {
-  const previousId = stringValue(currentVersion.runtime_config_json?.previous_published_version_id);
+  if (currentVersion.lifecycle_status === "draft") {
+    return agent.versions.find(v => v.id === agent.current_published_version_id);
+  }
+  const previousId = stringValue(currentVersion.runtime_config_json?.reactivated_from)
+    || stringValue(currentVersion.runtime_config_json?.previous_published_version_id);
+  if (!previousId && currentVersion.runtime_config_json?.previous_published_version_id === null) return undefined;
   if (previousId) {
     const explicit = agent.versions.find((version) => version.id === previousId);
     if (explicit) return explicit;
@@ -133,6 +138,16 @@ function baseVersionFiles(agent: Agent, currentVersion: AgentVersion, previousVe
   ];
 }
 
+function assetText(asset?: PromptAsset) {
+  if (!asset) return "";
+  const meta = asset.document_meta;
+  return [
+    ...(meta?.version_tag ? ["버전 태그 · " + meta.version_tag] : []),
+    ...(meta?.keywords?.length ? ["검색 키워드 · " + meta.keywords.join(", ")] : []),
+    asset.content_text ?? "",
+  ].join("\n");
+}
+
 function assetFiles(currentAssets: PromptAsset[], previousAssets: PromptAsset[]): FileDraft[] {
   const current = keyedAssets(currentAssets);
   const previous = keyedAssets(previousAssets);
@@ -144,8 +159,11 @@ function assetFiles(currentAssets: PromptAsset[], previousAssets: PromptAsset[])
       path,
       label: asset?.file_name ?? path,
       kind: asset?.usage_mode ?? "document",
-      oldText: previousAsset?.content_text ?? "",
-      newText: currentAsset?.content_text ?? "",
+      oldText: assetText(previousAsset),
+      newText: previousAsset && currentAsset && previousAsset.checksum !== currentAsset.checksum &&
+        previousAsset.content_text === currentAsset.content_text
+        ? assetText(currentAsset) + "\n[미리보기 범위 밖의 원문 변경]"
+        : assetText(currentAsset),
     };
   });
 }
@@ -183,7 +201,7 @@ function createDiffFile(draft: FileDraft): VersionDiffFile {
   };
 }
 
-function createLineDiff(oldText: string, newText: string): DiffLine[] {
+export function createLineDiff(oldText: string, newText: string): DiffLine[] {
   const oldLines = splitLines(oldText);
   const newLines = splitLines(newText);
   if (oldLines.length * newLines.length > MAX_LCS_CELLS) {
@@ -312,6 +330,7 @@ function formatModel(version: AgentVersion) {
   return formatRecord({
     provider: version.model_provider,
     model: version.model_name,
+    search_mode: version.runtime_config_json?.search_mode ?? "auto",
     temperature: version.temperature,
     max_output_tokens: version.max_output_tokens,
   });

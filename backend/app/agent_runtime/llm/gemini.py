@@ -23,6 +23,7 @@ class GeminiLLMClient:
         self.temperature = temperature
         self.max_output_tokens = max_output_tokens
         self.transport = transport
+        self.last_output_tokens: int | None = None  # provider-reported, when the stream includes usage
 
     async def generate(self, *, system_prompt: str, user_input: str, agent_name: str) -> str:
         chunks = [
@@ -56,6 +57,12 @@ class GeminiLLMClient:
                     if not line.startswith("data: "):
                         continue
                     data = json.loads(line.removeprefix("data: ").strip())
+                    usage = data.get("usageMetadata")
+                    if isinstance(usage, dict) and isinstance(usage.get("candidatesTokenCount"), int):
+                        thoughts = usage.get("thoughtsTokenCount")
+                        self.last_output_tokens = usage["candidatesTokenCount"] + (
+                            thoughts if isinstance(thoughts, int) else 0
+                        )
                     for candidate in data.get("candidates", []):
                         for part in candidate.get("content", {}).get("parts", []):
                             text = part.get("text")

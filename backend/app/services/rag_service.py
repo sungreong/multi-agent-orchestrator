@@ -30,6 +30,18 @@ class RagSearchResult:
     content: str
 
 
+@dataclass(frozen=True)
+class RagAssetHealth:
+    prompt_asset_id: str
+    file_name: str
+    usage_mode: str
+    status: str  # fresh | missing | stale | outdated | orphaned | error
+    reasons: list[str]
+    stored_chunks: int
+    expected_chunks: int
+    source_missing: bool
+
+
 class RagIndexService:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
@@ -74,6 +86,108 @@ class RagIndexService:
         for asset, chunks in plans:
             self._insert_chunks(asset, chunks, embedding_profile)
         return total
+
+    async def inspect_version(self, agent_version_id: str) -> list[RagAssetHealth]:
+        """읽기 전용: 현재 소스/청킹 설정 대비 저장된 청크의 최신성을 점검한다."""
+        embedding_profile = await ModelProfileService(self.session).get_active_profile("embedding")
+        runtime_settings = await SystemSettingsService(self.session).get_runtime_settings()
+        assets = list(
+            (
+                await self.session.scalars(
+                    select(PromptAsset)
+                    .where(PromptAsset.agent_version_id == agent_version_id)
+                    .order_by(PromptAsset.sort_order)
+                )
+            ).all()
+        )
+        stored_rows = list(
+            (
+                await self.session.scalars(
+                    select(AgentKnowledgeChunk)
+                    .where(AgentKnowledgeChunk.agent_version_id == agent_version_id)
+                    .order_by(AgentKnowledgeChunk.prompt_asset_id, AgentKnowledgeChunk.chunk_index)
+                )
+            ).all()
+        )
+        stored_by_asset: dict[str, list[AgentKnowledgeChunk]] = {}
+        for row in stored_rows:
+            stored_by_asset.setdefault(row.prompt_asset_id, []).append(row)
+        return [
+            self._inspect_asset(asset, stored_by_asset.get(asset.id, []), runtime_settings, embedding_profile)
+            for asset in assets
+            if asset.usage_mode == "rag" or asset.id in stored_by_asset
+        ]
+
+    def _inspect_asset(
+        self,
+        asset: PromptAsset,
+        stored: list[AgentKnowledgeChunk],
+        runtime_settings,
+        embedding_profile: ModelProfile | None,
+    ) -> RagAssetHealth:
+        def result(status: str, reasons: list[str], expected: int = 0, source_missing: bool = False):
+            return RagAssetHealth(
+                prompt_asset_id=asset.id,
+                file_name=asset.file_name,
+                usage_mode=asset.usage_mode,
+                status=status,
+                reasons=reasons,
+                stored_chunks=len(stored),
+                expected_chunks=expected,
+                source_missing=source_missing,
+            )
+
+        if asset.usage_mode != "rag":
+            return result("orphaned", ["non_rag_asset_has_chunks"])
+        source_missing = self._source_file_missing(asset)
+        try:
+            expected = self._chunks_for_asset(asset, runtime_settings, embedding_profile)
+        except ApiError:
+            return result("error", ["chunk_limit_exceeded"], source_missing=source_missing)
+        reasons: list[str] = ["source_file_missing"] if source_missing else []
+        if not expected:
+            return result("fresh" if not stored else "stale", reasons + ([] if not stored else ["source_empty"]), 0, source_missing)
+        if not stored:
+            return result("missing", reasons + ["no_chunks"], len(expected), source_missing)
+        indexes = [row.chunk_index for row in stored]
+        if indexes != list(range(len(stored))):
+            return result("missing", reasons + ["chunk_index_gap"], len(expected), source_missing)
+        if any(hashlib.sha256(row.content_text.encode()).hexdigest() != row.checksum for row in stored):
+            return result("stale", reasons + ["chunk_checksum_mismatch"], len(expected), source_missing)
+        expected_sums = [hashlib.sha256(chunk.encode()).hexdigest() for chunk in expected]
+        if [row.checksum for row in stored] == expected_sums:
+            if self._embeddings_differ(stored, expected, embedding_profile):
+                return result("outdated", reasons + ["embedding_profile_changed"], len(expected), source_missing)
+            return result("fresh", reasons, len(expected), source_missing)
+        normalized = self._normalize_for_chunking(
+            PromptFileService().read_prompt_asset(asset), runtime_settings.prompt_asset_parse_mode
+        )
+        if all(row.content_text in normalized for row in stored):
+            return result("outdated", reasons + ["chunking_config_changed"], len(expected), source_missing)
+        return result("stale", reasons + ["source_changed"], len(expected), source_missing)
+
+    def _embeddings_differ(
+        self,
+        stored: list[AgentKnowledgeChunk],
+        expected: list[str],
+        embedding_profile: ModelProfile | None,
+    ) -> bool:
+        for row, chunk in zip(stored, expected):
+            current = self.embed(chunk, embedding_profile)
+            saved = row.embedding_json or []
+            if len(saved) != len(current) or any(abs(a - b) > 1e-6 for a, b in zip(saved, current)):
+                return True
+        return False
+
+    @staticmethod
+    def _source_file_missing(asset: PromptAsset) -> bool:
+        if not asset.content_path:
+            return False
+        try:
+            service = PromptFileService()
+            return not service._resolve(asset.content_path).exists()
+        except ValueError:
+            return True
 
     def _chunks_for_asset(
         self,

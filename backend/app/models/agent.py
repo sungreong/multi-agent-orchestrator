@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, JSON, String, Text
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -80,6 +80,7 @@ class AgentVersion(Base):
 
 class PromptAsset(Base):
     __tablename__ = "prompt_assets"
+    document_meta: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     agent_version_id: Mapped[str] = mapped_column(ForeignKey("agent_versions.id"), index=True)
@@ -96,6 +97,23 @@ class PromptAsset(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     agent_version: Mapped[AgentVersion] = relationship(back_populates="prompt_assets")
+
+
+class DocumentRevision(Base):
+    __tablename__ = "document_revisions"
+    document_meta: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id", ondelete="CASCADE"), index=True)
+    version_number: Mapped[int] = mapped_column(Integer)
+    file_name: Mapped[str] = mapped_column(String(255))
+    usage_mode: Mapped[str] = mapped_column(String(32))
+    action: Mapped[str] = mapped_column(String(32))
+    actor: Mapped[str] = mapped_column(String(255))
+    note: Mapped[str] = mapped_column(String(500))
+    checksum: Mapped[str] = mapped_column(String(64))
+    content_path: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class PublishRequest(Base):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -8,32 +9,46 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes import (
     admin,
     admin_observability,
+    agent_preferences,
     agents,
     auth,
     chats,
+    development_requests,
+    request_board,
     guardrails,
     health,
     help_guides,
     hub,
+    incidents,
+    knowledge_health,
     model_profiles,
     prompt_assets,
+    run_schedules,
     runs,
-    settings as runtime_settings,
+    shared_combos,
     tools,
 )
+from app.api.routes import settings as runtime_settings
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.request_id import RequestIdMiddleware
 from app.core.seed import seed_defaults
+from app.services.run_scheduler import scheduler_loop
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     async with AsyncSessionLocal() as session:
         await seed_defaults(session)
-    yield
+    scheduler = asyncio.create_task(scheduler_loop(), name="run-scheduler")
+    try:
+        yield
+    finally:
+        scheduler.cancel()
+        with suppress(asyncio.CancelledError):
+            await scheduler
 
 
 def create_app() -> FastAPI:
@@ -51,12 +66,19 @@ def create_app() -> FastAPI:
     app.add_middleware(RequestIdMiddleware)
     register_exception_handlers(app)
     app.include_router(health.router)
+    app.include_router(agent_preferences.router)
+    app.include_router(knowledge_health.router)
+    app.include_router(run_schedules.router)
+    app.include_router(shared_combos.router)
     app.include_router(auth.router)
     app.include_router(agents.router)
     app.include_router(prompt_assets.router)
     app.include_router(hub.router)
+    app.include_router(incidents.router)
     app.include_router(model_profiles.router)
     app.include_router(chats.router)
+    app.include_router(development_requests.router)
+    app.include_router(request_board.router)
     app.include_router(runs.router)
     app.include_router(runtime_settings.router)
     app.include_router(tools.router)

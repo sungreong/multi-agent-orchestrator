@@ -11,6 +11,9 @@ const QUICK_TEST_PROMPTS = [
 ];
 
 type Props = {
+  compact?: boolean;
+  simple?: boolean;
+  toolNames?: string[];
   input: string;
   result: AgentTestResult | null;
   error: string;
@@ -29,6 +32,9 @@ type Props = {
 };
 
 export function AgentStudioTestPanel({
+  compact = false,
+  simple = false,
+  toolNames = [],
   input,
   result,
   error,
@@ -52,7 +58,7 @@ export function AgentStudioTestPanel({
   const errorCount = history.length - successCount;
 
   return (
-    <div className="grid gap-3 2xl:grid-cols-[minmax(0,1fr)_23rem]">
+    <div className={compact || simple ? "grid min-w-0 gap-3" : "grid gap-3 2xl:grid-cols-[minmax(0,1fr)_23rem]"}>
       <div className="grid min-w-0 gap-3">
         <div className="overflow-hidden border border-slate-200 bg-white" style={{ borderRadius: 8 }}>
           <div className="border-b border-slate-200 bg-slate-50 px-3 py-2">
@@ -63,12 +69,17 @@ export function AgentStudioTestPanel({
               </span>
               <span className="text-xs text-slate-500">
                 {canTest
-                  ? `${provider} · ${modelName} · 문서 ${promptAssetCount} · 툴 ${toolCount}`
+                  ? simple ? `문서 ${promptAssetCount}개 · 도구 ${toolCount}개` : `${provider} · ${modelName} · 문서 ${promptAssetCount} · 툴 ${toolCount}`
                   : "선택한 버전은 테스트할 수 없습니다."}
               </span>
             </div>
           </div>
           <div className="grid gap-2 p-3">
+            {simple && toolNames.length > 0 && (
+              <p className="break-words rounded-lg bg-amber-50 p-2 text-xs leading-5 text-amber-900">
+                질문에 따라 사용할 수 있는 도구 · {toolNames.join(", ")}
+              </p>
+            )}
             <div>
               <div className="mb-1 flex items-center justify-between gap-2 text-xs text-slate-500">
                 <span>질문</span>
@@ -76,13 +87,14 @@ export function AgentStudioTestPanel({
               </div>
               <textarea
                 className="input min-h-28 resize-y leading-6"
+                aria-label="테스트 질문"
                 value={input}
                 onChange={(event) => onInputChange(event.target.value)}
                 placeholder="에이전트에게 바로 던질 테스트 질문을 입력하세요."
               />
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex min-w-0 flex-wrap gap-1.5">
+              {!simple && <div className="flex min-w-0 flex-wrap gap-1.5">
                 {QUICK_TEST_PROMPTS.map((prompt) => (
                   <button
                     key={prompt}
@@ -94,8 +106,9 @@ export function AgentStudioTestPanel({
                     <Wand2 size={13} className="shrink-0" /> <span className="max-w-72 truncate">{prompt}</span>
                   </button>
                 ))}
-              </div>
-              <button className="button button-primary h-10 min-w-36 px-4" disabled={disabled} onClick={onRun}>
+              </div>}
+              {simple && <span className="text-xs leading-5 text-slate-600">저장한 초안으로 답변합니다. 질문은 자유롭게 수정하세요.</span>}
+              <button className="button button-primary min-h-11 w-full min-w-36 px-4 sm:w-auto" disabled={disabled} onClick={onRun}>
                 <Play size={15} /> {testing ? "실행 중" : "테스트 실행"}
               </button>
             </div>
@@ -110,8 +123,8 @@ export function AgentStudioTestPanel({
         {result ? <AgentTestResultPanel result={result} /> : null}
       </div>
 
-      <aside className="grid content-start gap-2 border border-slate-200 bg-slate-50 p-3" style={{ borderRadius: 8 }}>
-        <div className="flex items-center justify-between gap-2">
+      {(!simple || history.length > 0) && <aside className="grid min-w-0 content-start gap-2 border border-slate-200 bg-slate-50 p-3" style={{ borderRadius: 8 }}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="font-semibold">실험 로그</div>
             <div className="text-xs text-slate-500">
@@ -166,7 +179,7 @@ export function AgentStudioTestPanel({
             </div>
           ) : null}
         </div>
-      </aside>
+      </aside>}
 
       {historyModalOpen ? (
         <AgentTestHistoryModal

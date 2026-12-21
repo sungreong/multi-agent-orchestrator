@@ -265,7 +265,7 @@ async def test_agent_service_exposes_markdown_grep_search_for_studio_testing(ses
         "# 담당자\n개발 담당자는 현업 검증 담당자와 배포 시간을 확인합니다.",
     )
 
-    version, results, keywords = await AgentService(session).search_markdown_grep(
+    version, results, keywords, next_offset = await AgentService(session).search_markdown_grep(
         user,
         agent.id,
         "담당자",
@@ -274,6 +274,7 @@ async def test_agent_service_exposes_markdown_grep_search_for_studio_testing(ses
         max_results=4,
     )
 
+    assert next_offset is None
     assert version.id == asset.agent_version_id
     assert keywords == ["담당자"]
     assert len(results) == 1

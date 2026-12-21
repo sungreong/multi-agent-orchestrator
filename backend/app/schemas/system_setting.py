@@ -39,7 +39,7 @@ class RuntimeSettingsRead(BaseModel):
     rag_embedding_dimensions: int = Field(default=RAG_EMBEDDING_DIMENSIONS, ge=1)
     agent_loop_mode: Literal["legacy", "canary", "all"] = "all"
     agent_loop_canary_agent_version_ids: list[str] = []
-    agent_loop_recursion_limit: int = Field(default=5, ge=1, le=25)
+    agent_loop_recursion_limit: int = Field(default=12, ge=1, le=25)
     agent_loop_max_tool_calls: int = Field(default=5, ge=0, le=50)
 
     @model_validator(mode="after")

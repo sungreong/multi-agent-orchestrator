@@ -11,7 +11,7 @@ from app.core.seed import (
     TOOL_SCHEMA_AGENT_NAME,
     seed_defaults,
 )
-from app.models.agent import Agent, AgentVersion
+from app.models.agent import Agent, AgentVersion, PublishRequest
 from app.models.tool import Tool
 from app.models.user import User
 from app.repositories.agent_repository import AgentRepository
@@ -71,7 +71,9 @@ async def test_seed_defaults_adds_offline_tools_and_tool_authoring_agent(session
         "체크리스트 생성기",
     }.issubset(tool_names)
     assert expected_authoring_agents.issubset({agent.name for agent in agents})
-    assert expected_authoring_agents.issubset({agent.name for agent in published_agents})
+    assert not published_agents
+    pending = (await session.scalars(select(PublishRequest).where(PublishRequest.status == "pending"))).all()
+    assert len(pending) == len(expected_authoring_agents)
     for agent_name in expected_authoring_agents:
         agent = next(agent for agent in agents if agent.name == agent_name)
         authoring_agent = await AgentRepository(session).get_agent(agent.id)
@@ -79,7 +81,7 @@ async def test_seed_defaults_adds_offline_tools_and_tool_authoring_agent(session
             version.lifecycle_status: {tool.name for tool in version.tools}
             for version in authoring_agent.versions
         }
-        assert {RAG_TOOL_NAME, MARKDOWN_GREP_TOOL_NAME}.issubset(version_tool_names["published"])
+        assert {RAG_TOOL_NAME, MARKDOWN_GREP_TOOL_NAME}.issubset(version_tool_names["pending_review"])
         assert {RAG_TOOL_NAME, MARKDOWN_GREP_TOOL_NAME}.issubset(version_tool_names["draft"])
 
 
@@ -97,11 +99,11 @@ async def test_seed_defaults_adds_tool_authoring_agent_prompt(session) -> None:
             )
         ).all()
     )
-    published = next(version for version in versions if version.lifecycle_status == "published")
+    published = next(version for version in versions if version.lifecycle_status == "pending_review")
     draft = next(version for version in versions if version.lifecycle_status == "draft")
 
-    assert agent.visibility == "official"
-    assert agent.status == "published"
+    assert agent.visibility == "private"
+    assert agent.status == "draft"
     assert len(versions) == 2
     assert "Tool Authoring Agent" in published.system_prompt
     assert "runtime package catalog" in published.system_prompt
@@ -115,14 +117,14 @@ async def test_seed_defaults_adds_tool_authoring_agent_prompt(session) -> None:
     schema_published = await session.scalar(
         select(AgentVersion).where(
             AgentVersion.agent_id == schema_agent.id,
-            AgentVersion.lifecycle_status == "published",
+            AgentVersion.lifecycle_status == "pending_review",
         )
     )
     code_agent = await session.scalar(select(Agent).where(Agent.name == TOOL_CODE_AGENT_NAME))
     code_published = await session.scalar(
         select(AgentVersion).where(
             AgentVersion.agent_id == code_agent.id,
-            AgentVersion.lifecycle_status == "published",
+            AgentVersion.lifecycle_status == "pending_review",
         )
     )
     assert "Tool Schema Generation Agent" in PromptFileService().read_version_system_prompt(schema_published)
@@ -170,13 +172,13 @@ async def test_seed_defaults_backfills_official_agent_management_draft(session) 
 
 
 @pytest.mark.asyncio
-async def test_seed_defaults_refreshes_tool_authoring_agent_prompt(session) -> None:
+async def test_seed_defaults_preserves_review_snapshot(session) -> None:
     await seed_defaults(session)
     agent = await session.scalar(select(Agent).where(Agent.name == TOOL_AUTHORING_AGENT_NAME))
     version = await session.scalar(
         select(AgentVersion).where(
             AgentVersion.agent_id == agent.id,
-            AgentVersion.lifecycle_status == "published",
+            AgentVersion.lifecycle_status == "pending_review",
         )
     )
     version.system_prompt = "stale prompt"
@@ -187,12 +189,11 @@ async def test_seed_defaults_refreshes_tool_authoring_agent_prompt(session) -> N
     refreshed = await session.scalar(
         select(AgentVersion).where(
             AgentVersion.agent_id == agent.id,
-            AgentVersion.lifecycle_status == "published",
+            AgentVersion.lifecycle_status == "pending_review",
         )
     )
 
-    assert "Tool Authoring Agent" in refreshed.system_prompt
-    assert "langchain.tools" in refreshed.system_prompt
+    assert refreshed.system_prompt == "stale prompt"
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,5 @@
 import { FileText, Search, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { searchAgentGrep, searchAgentRag } from "../api/endpoints";
 import type {
   GrepSearchMatch,
@@ -57,19 +57,19 @@ export function RagSearchModal({ agentId, versionId, assets, mode = "rag", open,
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState("");
+  const request = useRef(0);
+  const [offset, setOffset] = useState(0);
   const [result, setResult] = useState<SearchResult | null>(null);
 
   useEffect(() => {
+    resetSearchView();
     if (!open) return;
-    setSearchError("");
-    setResult(null);
-    setSelectedIndex(0);
     setSelectedAssetIds((current) => {
       const available = new Set(searchableAssets.map((asset) => asset.id));
       const next = current.filter((id) => available.has(id));
       return next.length ? next : searchableAssets.map((asset) => asset.id);
     });
-  }, [mode, open, searchableAssets]);
+  }, [mode, open, searchableAssets, versionId]);
 
   if (!open) return null;
 
@@ -80,6 +80,9 @@ export function RagSearchModal({ agentId, versionId, assets, mode = "rag", open,
   const canSearch = Boolean(versionId && query.trim() && selectedAssetIds.length && !searching);
 
   function resetSearchView() {
+    request.current++;
+    setSearching(false);
+    setOffset(0);
     setSearchError("");
     setResult(null);
     setSelectedIndex(0);
@@ -94,12 +97,11 @@ export function RagSearchModal({ agentId, versionId, assets, mode = "rag", open,
     );
   }
 
-  async function runSearch() {
+  async function runSearch(page = 0) {
     if (!canSearch) return;
+    const id = ++request.current;
     setSearching(true);
     setSearchError("");
-    setResult(null);
-    setSelectedIndex(0);
     try {
       const payload = {
         query: query.trim(),
@@ -115,12 +117,17 @@ export function RagSearchModal({ agentId, versionId, assets, mode = "rag", open,
               match_mode: matchMode,
               context_lines: contextLines,
               max_results: maxResults,
+              offset: page,
             });
+      if (id !== request.current) return;
+      setOffset(page);
+      setSelectedIndex(0);
       setResult(nextResult);
     } catch (error) {
+      if (id !== request.current) return;
       setSearchError(error instanceof Error ? error.message : `${copy.title}에 실패했습니다.`);
     } finally {
-      setSearching(false);
+      if (id === request.current) setSearching(false);
     }
   }
 
@@ -242,7 +249,7 @@ export function RagSearchModal({ agentId, versionId, assets, mode = "rag", open,
                   </div>
                 </div>
               )}
-              <button className="button button-primary h-10" disabled={!canSearch} onClick={runSearch}>
+              <button className="button button-primary h-10" disabled={!canSearch} onClick={() => runSearch()}>
                 <Search size={16} /> {searching ? "조회 중" : "조회"}
               </button>
               {!selectedAssetIds.length ? (
@@ -317,13 +324,22 @@ export function RagSearchModal({ agentId, versionId, assets, mode = "rag", open,
                   {isGrepResult(result) ? ` · 키워드 ${result.keywords.join(", ")}` : ""}
                 </div>
               </div>
+              {isGrepResult(result) && (offset > 0 || result.next_offset != null) && (
+                <div className="flex items-center gap-2 text-xs">
+                  <button className="button" disabled={searching || !offset}
+                    onClick={() => runSearch(Math.max(0, offset - maxResults))}>이전 결과</button>
+                  <span aria-live="polite">{offset + 1}–{offset + matches.length}</span>
+                  <button className="button" disabled={searching || result.next_offset == null}
+                    onClick={() => runSearch(result.next_offset ?? 0)}>다음 결과</button>
+                </div>
+              )}
               <span className="border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-500" style={{ borderRadius: 999 }}>
                 {copy.badge}
               </span>
             </div>
 
             {result ? (
-              <div className="grid min-h-0 grid-rows-[minmax(0,1fr)_auto] gap-3">
+              <div key={offset} className="grid min-h-0 grid-rows-[minmax(0,1fr)_auto] gap-3">
                 <div className="min-h-0 overflow-auto border border-slate-200" style={{ borderRadius: 8 }}>
                   <table className="w-full min-w-[880px] text-left text-sm">
                     <thead className="sticky top-0 bg-slate-50 text-xs font-semibold uppercase tracking-normal text-slate-500">

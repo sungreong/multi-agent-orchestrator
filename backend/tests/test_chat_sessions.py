@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import pytest
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from release_fixtures import approved_agent
 
-from app.api.routes.chats import list_chat_messages
-from app.core.database import Base
+import pytest
+from sqlalchemy import event, select
+
+from app.api.routes.chats import list_chat_messages, list_chat_sessions
+from app.api.routes.hub import get_hub_agent, list_hub_agents
 from app.core.errors import ApiError
 from app.models.audit import AuditLog
 from app.models.agent import AgentVersion
@@ -18,17 +19,6 @@ from app.services.publish_service import PublishService
 from app.services.run_service import RunService
 
 
-@pytest.fixture()
-async def session():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    maker = async_sessionmaker(engine, expire_on_commit=False)
-    async with maker() as db:
-        yield db
-    await engine.dispose()
-
-
 async def make_users(session):
     user = User(email="chat-user@example.com", display_name="Chat User", role="user")
     admin = User(email="chat-admin@example.com", display_name="Chat Admin", role="admin")
@@ -38,9 +28,59 @@ async def make_users(session):
 
 
 @pytest.mark.asyncio
+async def test_history_and_hub_query_budget(session) -> None:
+    user, admin = await make_users(session)
+    agent = await approved_agent(session,
+        admin,
+        AgentCreate(
+            name="공식 리뷰어",
+            short_description="A",
+            long_description="A",
+            system_prompt="You are reviewer A.",
+        ),
+        "req-a",
+    )
+    refs = [{
+        "agent_id": agent.id,
+        "version_id": agent.current_published_version_id,
+        "name": agent.name,
+        "source": "hub",
+    }]
+    for index in range(20):
+        session.add(ChatSession(
+            owner_user_id=user.id,
+            title=str(index),
+            selected_agent_refs=refs if index < 15 else [],
+        ))
+    await session.commit()
+    statements = []
+
+    def record_query(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    engine = session.get_bind()
+    event.listen(engine, "before_cursor_execute", record_query)
+    try:
+        history = await list_chat_sessions(session, user)
+        history_count = len(statements)
+        statements.clear()
+        cards = await list_hub_agents(session, user)
+    finally:
+        event.remove(engine, "before_cursor_execute", record_query)
+
+    assert len(history) == 20
+    assert sum(len(item.selected_agents) for item in history) == 15
+    assert [card.agent_id for card in cards] == [agent.id]
+    assert history_count <= 3
+    assert len(statements) <= 2
+    assert all("system_prompt" not in sql for sql in statements)
+
+
+@pytest.mark.asyncio
 async def test_unified_chat_resolves_agent_ids_to_published_versions(session) -> None:
     user, admin = await make_users(session)
-    first = await PublishService(session).create_official_agent(
+    first = await approved_agent(session,
         admin,
         AgentCreate(
             name="공식 리뷰어 A",
@@ -50,7 +90,7 @@ async def test_unified_chat_resolves_agent_ids_to_published_versions(session) ->
         ),
         "req-a",
     )
-    second = await PublishService(session).create_official_agent(
+    second = await approved_agent(session,
         admin,
         AgentCreate(
             name="공식 리뷰어 B",
@@ -79,7 +119,7 @@ async def test_unified_chat_resolves_agent_ids_to_published_versions(session) ->
 @pytest.mark.asyncio
 async def test_single_agent_chat_uses_single_agent_execution_mode(session) -> None:
     user, admin = await make_users(session)
-    agent = await PublishService(session).create_official_agent(
+    agent = await approved_agent(session,
         admin,
         AgentCreate(
             name="단일 실행 리뷰어",
@@ -102,7 +142,7 @@ async def test_single_agent_chat_uses_single_agent_execution_mode(session) -> No
 @pytest.mark.asyncio
 async def test_run_service_lists_recent_history_excluding_current_run(session) -> None:
     user, admin = await make_users(session)
-    agent = await PublishService(session).create_official_agent(
+    agent = await approved_agent(session,
         admin,
         AgentCreate(
             name="히스토리 계산 에이전트",
@@ -156,7 +196,7 @@ async def test_run_service_lists_recent_history_excluding_current_run(session) -
 @pytest.mark.asyncio
 async def test_run_service_updates_chat_session_title_and_user_message(session) -> None:
     user, admin = await make_users(session)
-    agent = await PublishService(session).create_official_agent(
+    agent = await approved_agent(session,
         admin,
         AgentCreate(
             name="이력 저장 에이전트",
@@ -236,7 +276,7 @@ async def test_chat_message_list_is_scoped_to_owner(session) -> None:
 @pytest.mark.asyncio
 async def test_run_service_lists_latest_session_agent_cards(session) -> None:
     user, admin = await make_users(session)
-    first = await PublishService(session).create_official_agent(
+    first = await approved_agent(session,
         admin,
         AgentCreate(
             name="기획 리뷰어",
@@ -246,7 +286,7 @@ async def test_run_service_lists_latest_session_agent_cards(session) -> None:
         ),
         "req-agent-first",
     )
-    second = await PublishService(session).create_official_agent(
+    second = await approved_agent(session,
         admin,
         AgentCreate(
             name="계산 에이전트",
@@ -275,7 +315,13 @@ async def test_run_service_lists_latest_session_agent_cards(session) -> None:
         "req-run-second",
     )
 
+    # Sessions created before selected_agent_refs was introduced use the latest run.
+    chat_session.selected_agent_refs = []
+    await session.commit()
     cards = (await service.list_latest_agent_cards_by_session_ids([chat_session.id]))[chat_session.id]
+    assert await service.list_latest_agent_cards_by_session_ids(
+        [chat_session.id], user=admin
+    ) == {chat_session.id: []}
 
     assert [card["agent_id"] for card in cards] == [second.id]
     assert cards[0]["name"] == "계산 에이전트"
@@ -285,7 +331,7 @@ async def test_run_service_lists_latest_session_agent_cards(session) -> None:
 @pytest.mark.asyncio
 async def test_chat_session_reconciles_updated_hub_agent_to_current_version(session) -> None:
     user, admin = await make_users(session)
-    agent = await PublishService(session).create_official_agent(
+    agent = await approved_agent(session,
         admin,
         AgentCreate(
             name="업데이트 대상 에이전트",
@@ -321,6 +367,12 @@ async def test_chat_session_reconciles_updated_hub_agent_to_current_version(sess
     agent.current_published_version_id = next_version.id
     await session.commit()
 
+    history = await list_chat_sessions(session, user)
+    assert history[0].selected_agents[0].version_id == next_version.id
+    assert chat_session.selected_agent_refs[0]["version_id"] == old_version_id
+    hub_card = await get_hub_agent(agent.id, session, user)
+    assert hub_card.version_id == next_version.id
+    assert hub_card.usage_count == 1
     selection = await service.get_reconciled_chat_session_agents(user, chat_session.id)
 
     assert selection["selected_agents"][0]["version_id"] == next_version.id
@@ -333,7 +385,7 @@ async def test_chat_session_reconciles_updated_hub_agent_to_current_version(sess
 @pytest.mark.asyncio
 async def test_chat_session_reconciles_unavailable_agent_and_persists_removal(session) -> None:
     user, admin = await make_users(session)
-    agent = await PublishService(session).create_official_agent(
+    agent = await approved_agent(session,
         admin,
         AgentCreate(
             name="삭제된 선택 에이전트",
@@ -425,7 +477,7 @@ async def test_owner_draft_version_can_run_even_if_hub_status_is_disabled(sessio
 @pytest.mark.asyncio
 async def test_run_service_deletes_chat_session_and_trace(session) -> None:
     user, admin = await make_users(session)
-    agent = await PublishService(session).create_official_agent(
+    agent = await approved_agent(session,
         admin,
         AgentCreate(
             name="삭제 이력 에이전트",

@@ -1,18 +1,23 @@
+import { ChatReleaseNotice, useReleaseWatch } from "../components/ChatReleaseNotice";
+import { runChatSession } from "../api/workspaceRuns";
+import { DocumentProgress } from "../components/DocumentProgress";
 import {
   Bot,
-  Building2,
+  BotMessageSquare,
   CalendarDays,
-  Check,
   ChevronDown,
   ChevronRight,
   PanelRight,
-  Search,
-  Send,
+  Square,
+  ArrowUp,
   X,
 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
-import { streamPost } from "../api/client";
+import { KeyboardEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { sameTeam } from "../components/TeamAssignments";
+import { ChatRunControls, defaults, type RunSettings } from "../components/ChatRunControls";
+import { usageLabel } from "../components/RunAnswers";
+import { apiFetch } from "../api/client";
 import {
   createChatSession,
   getRuntimeSettings,
@@ -20,24 +25,23 @@ import {
   listChatMessages,
   listChatSessionAgents,
   listHubAgents,
-  listMineAgents,
 } from "../api/endpoints";
+import { ChatSidePanel } from "../components/ChatSidePanel";
 import { ChatMessageRow } from "../components/ChatMessageRow";
 import { ChatQuickStart } from "../components/ChatQuickStart";
 import { DocumentReferencesPanel } from "../components/DocumentReferencesPanel";
 import { RunTraceModal } from "../components/RunTraceModal";
 import { RunTracePanel } from "../components/RunTracePanel";
+import { useAuthStore } from "../stores/authStore";
 import { useSelectedAgentsStore } from "../stores/selectedAgentsStore";
 import { useToastStore } from "../stores/toastStore";
 import type {
-  Agent,
   AgentCard,
-  ChatMessage,
-  ChatSessionAgentsResponse,
   RagReference,
-  RunTrace,
 } from "../types/domain";
-import { agentCardMeta, agentSelectionLabel, toHubAgentCard, toMyAgentCard } from "./agentCardUtils";
+import { ChatAgentPicker } from "../components/ChatAgentPicker";
+import { useChatShortcuts } from "../hooks/useChatShortcuts";
+import { agentSelectionLabel, toHubAgentCard } from "./agentCardUtils";
 import {
   appendVisibleStreamEvent,
   formatStreamEvent,
@@ -51,31 +55,30 @@ type Message = {
   role: "user" | "assistant" | "system";
   content: string;
   created_at?: string;
+  failed?: boolean;
   run_id?: string | null;
   rag_references?: RagReference[];
 };
 
 const EMPTY_AGENTS: AgentCard[] = [];
-const EMPTY_MINE_AGENTS: Agent[] = [];
-const EMPTY_MESSAGES: ChatMessage[] = [];
-const EMPTY_SESSION_AGENTS_RESPONSE: ChatSessionAgentsResponse = { selected_agents: [], notices: [] };
+const StableMessageRow = memo(ChatMessageRow);
 
 type Props = {
+  visible?: boolean;
+  activityRef?: { current: { hasDraft: boolean; running: boolean } };
   activeSessionId?: string | null;
-  restoreSessionId?: string | null;
-  restoreToken?: number;
+  restoreAgents?: boolean;
   onSessionChange?: (sessionId: string | null) => void;
-  onHistoryChanged?: () => void;
   onOpenHub?: () => void;
   onOpenStudio?: () => void;
 };
 
 export function ChatPage({
+  visible = true,
+  activityRef,
   activeSessionId = null,
-  restoreSessionId = null,
-  restoreToken = 0,
+  restoreAgents = false,
   onSessionChange,
-  onHistoryChanged,
   onOpenHub,
   onOpenStudio,
 }: Props) {
@@ -86,27 +89,32 @@ export function ChatPage({
   const maxSelectedAgents = useSelectedAgentsStore((state) => state.maxSelectedAgents);
   const setMaxSelectedAgents = useSelectedAgentsStore((state) => state.setMaxSelectedAgents);
   const showToast = useToastStore((state) => state.show);
-  const { data: runtimeSettings } = useQuery({ queryKey: ["runtime-settings"], queryFn: getRuntimeSettings });
-  const { data: hubAgentData = EMPTY_AGENTS } = useQuery({ queryKey: ["hub-agents"], queryFn: listHubAgents });
-  const { data: mineData = EMPTY_MINE_AGENTS } = useQuery({ queryKey: ["mine-agents"], queryFn: listMineAgents });
-  const {
-    data: persistedMessages = EMPTY_MESSAGES,
-    isFetching: isFetchingPersistedMessages,
-    isSuccess: persistedMessagesLoaded,
-  } = useQuery({
+  const userId = useAuthStore((state) => state.user?.id);
+  const { data: runtimeSettings } = useQuery({ queryKey: ["runtime-settings"], queryFn: getRuntimeSettings, staleTime: 30_000 });
+  const hub = useQuery({
+    queryKey: ["hub-agents", userId], queryFn: listHubAgents, staleTime: 15_000,
+    refetchInterval: selected.length ? 30_000 : false, refetchOnWindowFocus: "always",
+  });
+  const hubAgentData = hub.data ?? EMPTY_AGENTS;
+  // History navigation remounts the page. A new session created during a run already has local messages.
+  const [restoring, setRestoring] = useState(Boolean(activeSessionId));
+  const history = useQuery({
     queryKey: ["chat-session-messages", activeSessionId],
     queryFn: () => listChatMessages(activeSessionId!),
-    enabled: Boolean(activeSessionId),
+    enabled: restoring,
+    retry: 1,
   });
-  const { data: sessionAgentState = EMPTY_SESSION_AGENTS_RESPONSE, isSuccess: sessionAgentsLoaded } = useQuery({
+  const selection = useQuery({
     queryKey: ["chat-session-agents", activeSessionId],
     queryFn: () => listChatSessionAgents(activeSessionId!),
-    enabled: Boolean(activeSessionId),
+    enabled: restoring && restoreAgents,
+    retry: 1,
   });
-  const [input, setInput] = useState("이 요구사항을 제품 관점에서 검토해줘.");
+  const restoreFailed = restoring && (history.isError || (restoreAgents && selection.isError));
+  const [input, setInput] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(activeSessionId);
-  const [trace, setTrace] = useState<RunTrace | null>(null);
+  const [traceId, setTraceId] = useState<string | null>(null);
   const [traceModalRunId, setTraceModalRunId] = useState<string | null>(null);
   const [streamEvents, setStreamEvents] = useState<StreamEvent[]>([]);
   const [agentDrafts, setAgentDrafts] = useState<Record<string, string>>({});
@@ -115,31 +123,46 @@ export function ChatPage({
     references: RagReference[];
   } | null>(null);
   const [liveStatus, setLiveStatus] = useState("대기 중");
+  const [settings, setSettings] = useState<RunSettings>(defaults);
+  const [usage, setUsage] = useState("");
+  const [stopping, setStopping] = useState(false);
   const [running, setRunning] = useState(false);
+  useEffect(() => {
+    if (activityRef) activityRef.current = { hasDraft: Boolean(input.trim()), running };
+  }, [activityRef, input, running]);
   const [showTrace, setShowTrace] = useState(false);
-  const [showAgentPicker, setShowAgentPicker] = useState(false);
-  const [agentPickerPlacement, setAgentPickerPlacement] = useState<"header" | "composer">("header");
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const shortcuts = useChatShortcuts(userId);
+  const [retryInput, setRetryInput] = useState("");
+  const activeRunId = useRef<string | null>(null);
+  const [participants, setParticipants] = useState<AgentCard[]>([]);
   const [expandedDateKeys, setExpandedDateKeys] = useState<Set<string>>(() => new Set());
+  const composer = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
-  const restoredMessagesRef = useRef("");
-  const restoredSessionRef = useRef("");
-  const resetSessionRef = useRef("");
+  const trace = useQuery({
+    queryKey: ["run-trace", traceId],
+    queryFn: () => getRunTrace(traceId!),
+    enabled: showTrace && Boolean(traceId),
+    retry: 1,
+  });
+  const openReferences = useCallback((references: RagReference[], index: number) => {
+    setShowTrace(false);
+    setReferencePanel({ messageLabel: `답변 ${index + 1}`, references });
+  }, []);
   const seenSeqRef = useRef<Set<number>>(new Set());
-  const hubAgents = useMemo(() => hubAgentData.map(toHubAgentCard), [hubAgentData]);
-  const myAgentCards = useMemo(
-    () => mineData.map(toMyAgentCard).filter((agent): agent is AgentCard => Boolean(agent)),
-    [mineData],
-  );
-  const availableAgents = useMemo(
-    () => uniqueAgentCardsByVersion([...myAgentCards, ...hubAgents]),
-    [hubAgents, myAgentCards],
-  );
-  const sessionAgents = sessionAgentState.selected_agents;
-  const sessionAgentNotices = sessionAgentState.notices;
+  const availableAgents = useMemo(() => hubAgentData.map(toHubAgentCard), [hubAgentData]);
+  const { changes, setChanges } = useReleaseWatch(availableAgents, hub.isSuccess && !hub.isFetching && !running && !restoring, visible);
   const isSingleAgent = selected.length === 1;
   const selectedVersionIds = selected.map((agent) => agent.version_id);
-  const isRestoringHistory = Boolean(activeSessionId && activeSessionId === restoreSessionId && restoreToken);
-  const showHistoryLoading = Boolean(isRestoringHistory && isFetchingPersistedMessages && !messages.length && !running);
+  const assignments = settings.agent_assignments;
+  const hasAssignments = sameTeam(assignments, selected);
+  const team = hasAssignments ? assignments!.map(row => selected.find(a => a.version_id === row.version_id)!) : selected;
+  useEffect(() => {
+    if (assignments && !hasAssignments) {
+      setSettings(previous => ({ ...previous, agent_assignments: undefined }));
+      showToast({ kind: "warning", title: "참여 에이전트가 바뀌어 직접 분담을 초기화했습니다." });
+    }
+  }, [assignments, hasAssignments, showToast]);
   const showSidePanel = showTrace || Boolean(referencePanel);
   const chatDateGroups = useMemo(() => groupMessagesByLocalDate(messages), [messages]);
 
@@ -152,94 +175,47 @@ export function ChatPage({
   }, [runtimeSettings?.max_selected_agents, setMaxSelectedAgents]);
 
   useEffect(() => {
-    const resetKey = `${activeSessionId ?? "new"}:${restoreSessionId ?? "none"}:${restoreToken}`;
-    if (resetSessionRef.current === resetKey) return;
-    resetSessionRef.current = resetKey;
-    setSessionId((current) => (current === activeSessionId ? current : activeSessionId));
-    setTrace((current) => (current === null ? current : null));
-    setTraceModalRunId((current) => (current === null ? current : null));
-    setStreamEvents((items) => (items.length ? [] : items));
-    setAgentDrafts((drafts) => (Object.keys(drafts).length ? {} : drafts));
-    setReferencePanel((current) => (current === null ? current : null));
-    setExpandedDateKeys((keys) => (keys.size ? new Set() : keys));
-    if (!activeSessionId) {
-      setMessages((items) => (items.length ? [] : items));
-    } else if (activeSessionId === restoreSessionId && restoreToken) {
-      setMessages((items) => (items.length ? [] : items));
-    }
-  }, [activeSessionId, restoreSessionId, restoreToken]);
-
-  useEffect(() => {
-    if (
-      !activeSessionId ||
-      activeSessionId !== restoreSessionId ||
-      !restoreToken ||
-      running ||
-      isFetchingPersistedMessages ||
-      !persistedMessagesLoaded
-    ) {
-      return;
-    }
-    const restoreKey = `${activeSessionId}:${restoreToken}`;
-    if (restoredMessagesRef.current === restoreKey) return;
-    restoredMessagesRef.current = restoreKey;
-    const nextMessages = persistedMessages.map((message) => ({
+    if (!restoring || !history.isSuccess || history.isFetching) return;
+    if (restoreAgents && (!selection.isSuccess || selection.isFetching)) return;
+    setMessages(history.data.map((message) => ({
       id: message.id,
       role: message.role,
       content: message.content,
       created_at: message.created_at,
       run_id: message.run_id,
       rag_references: normalizeRagReferences(message.rag_references ?? message.metadata_json?.rag_references),
-    }));
-    setMessages((items) => (sameMessages(items, nextMessages) ? items : nextMessages));
-  }, [
-    activeSessionId,
-    restoreSessionId,
-    restoreToken,
-    isFetchingPersistedMessages,
-    persistedMessages,
-    persistedMessagesLoaded,
-    running,
-  ]);
-
-  useEffect(() => {
-    if (!activeSessionId || activeSessionId !== restoreSessionId || !restoreToken || !sessionAgentsLoaded) return;
-    const restoreKey = `${activeSessionId}:${restoreToken}`;
-    if (restoredSessionRef.current === restoreKey) return;
-    restoredSessionRef.current = restoreKey;
-    const currentVersionIds = useSelectedAgentsStore
-      .getState()
-      .selected.map((agent) => agent.version_id)
-      .join("|");
-    const nextVersionIds = sessionAgents.map((agent) => agent.version_id).join("|");
-    if (currentVersionIds !== nextVersionIds) {
-      setSelected(sessionAgents);
+    })));
+    if (restoreAgents && selection.data) {
+      const released = selection.data.selected_agents.filter(a => a.source === "hub" && a.lifecycle_status === "published");
+      setSelected(released);
+      if (released.length !== selection.data.selected_agents.length) {
+        showToast({ kind: "info", title: "이전 대화의 초안은 제외했습니다.", message: "초안은 Studio 팀 테스트에서 실행하세요." });
+      }
+      setChanges(selection.data.notices);
+      void hub.refetch();
+      for (const notice of selection.data.notices) {
+        showToast({
+          kind: notice.type === "removed" ? "warning" : "info",
+          title: notice.type === "removed" ? "에이전트 제거됨" : "에이전트 업데이트됨",
+          message: notice.message,
+          durationMs: 7000,
+        });
+      }
+      if (selection.data.notices.length) void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
     }
-    sessionAgentNotices.forEach((notice) => {
-      showToast({
-        kind: notice.type === "removed" ? "warning" : "info",
-        title: notice.type === "removed" ? "에이전트 제거됨" : "에이전트 업데이트됨",
-        message: notice.message,
-        durationMs: 7000,
-      });
-    });
-    if (sessionAgentNotices.length) {
-      onHistoryChanged?.();
-    }
-  }, [
-    activeSessionId,
-    onHistoryChanged,
-    restoreSessionId,
-    restoreToken,
-    sessionAgentNotices,
-    sessionAgents,
-    sessionAgentsLoaded,
-    setSelected,
-    showToast,
-  ]);
+    setRestoring(false);
+  }, [history.data, history.isFetching, history.isSuccess, queryClient, restoreAgents, restoring,
+    selection.data, selection.isFetching, selection.isSuccess, setSelected, showToast]);
 
   async function runChat() {
-    if (!selected.length || !input.trim() || running) return;
+    if (restoring || !input.trim() || running) return;
+    if (!selected.length) {
+      setPickerOpen(true);
+      return;
+    }
+    setChanges([]);
+    setRetryInput("");
+    setParticipants(selected);
     const userInput = input.trim();
     const submittedAt = new Date().toISOString();
     abortRef.current?.abort();
@@ -247,15 +223,19 @@ export function ChatPage({
     abortRef.current = controller;
     seenSeqRef.current = new Set();
     setInput("");
+    setUsage("");
     setRunning(true);
-    setTrace(null);
+    setTraceId(null);
+    setShowTrace(false);
     setStreamEvents([]);
     setAgentDrafts({});
     setReferencePanel(null);
-    setShowAgentPicker(false);
+    setPickerOpen(false);
     setLiveStatus("연결 중");
     let assistant = "";
+    activeRunId.current = null;
     let runId = "";
+    let terminal = false;
     const updateAssistantMessage = (content: string, extras: Partial<Message> = {}) => {
       setMessages((items) => {
         const next = [...items];
@@ -275,35 +255,42 @@ export function ChatPage({
       { role: "user", content: userInput, created_at: submittedAt },
       { role: "assistant", content: "", created_at: submittedAt },
     ]);
+    let requestSessionId = sessionId;
     try {
-      let activeSessionId = sessionId;
-      if (!activeSessionId) {
-        const created = await createChatSession(sessionTitle(userInput));
-        activeSessionId = created.id;
+      if (!requestSessionId) {
+        const created = await createChatSession(sessionTitle(userInput), controller.signal);
+        if (controller.signal.aborted) return;
+        requestSessionId = created.id;
         setSessionId(created.id);
         onSessionChange?.(created.id);
-        onHistoryChanged?.();
+        void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       }
-      await streamPost(
-        "/api/chat/runs/stream",
-        {
+      await runChatSession({
           input_message: userInput,
-          session_id: activeSessionId,
-          selected_agent_version_ids: selected.map((agent) => agent.version_id),
-          execution_mode: isSingleAgent ? "single_agent" : "all_selected_multi_agent",
+          session_id: requestSessionId,
+          selected_agent_version_ids: team.map((agent) => agent.version_id),
+          ...settings,
+          agent_assignments: hasAssignments ? assignments : undefined,
+          execution_mode: isSingleAgent ? "single_agent" : hasAssignments ? "sequential" : "auto_graph",
         },
         (event, data) => {
+          if (controller.signal.aborted || event === "heartbeat") return;
+          if (event === "run.started") shortcuts.remember(selectedVersionIds);
           const seq = Number(data.seq ?? 0);
           if (seq) {
             if (seenSeqRef.current.has(seq)) return;
             seenSeqRef.current.add(seq);
           }
-          const nextEvent = toStreamEvent(event, data);
-          setStreamEvents((items) => appendVisibleStreamEvent(items, nextEvent));
-          if (nextEvent.event !== "heartbeat") {
+          if (data.usage && typeof data.usage === "object") setUsage(usageLabel(data.usage as Record<string, unknown>));
+          if (!event.endsWith(".delta")) {
+            const nextEvent = toStreamEvent(event, data);
+            setStreamEvents((items) => appendVisibleStreamEvent(items, nextEvent));
             setLiveStatus(formatStreamEvent(nextEvent));
           }
-          if (typeof data.run_id === "string") runId = data.run_id;
+          if (typeof data.run_id === "string") {
+            runId = data.run_id;
+            activeRunId.current = runId;
+          }
           if (event === "agent.token.delta") {
             const key = String(data.agent_version_id ?? data.agent_name ?? "agent");
             const token = String(data.token ?? "");
@@ -313,9 +300,12 @@ export function ChatPage({
             assistant += String(data.token ?? "");
             updateAssistantMessage(assistant);
           }
+          if (event === "run.completed" || event === "run.failed" || event === "guardrail.blocked") terminal = true;
           if (event === "guardrail.blocked" || event === "run.failed") {
-            assistant = formatTerminalMessage(event, data);
-            updateAssistantMessage(assistant);
+            if (event === "run.failed") setRetryInput(userInput);
+            const notice = formatTerminalMessage(event, data);
+            assistant = data.status === "cancelled" && assistant ? assistant + "\n\n" + notice : notice;
+            updateAssistantMessage(assistant, { failed: true, run_id: event === "run.failed" ? runId : undefined });
           }
           if (event === "run.completed") {
             assistant = String(data.final_answer ?? assistant);
@@ -324,19 +314,41 @@ export function ChatPage({
               run_id: typeof data.run_id === "string" ? data.run_id : runId || undefined,
               rag_references: ragReferences,
             });
+            if (Array.isArray(data.failed_version_ids) && data.failed_version_ids.length) {
+              showToast({ kind: "warning", title: "일부 답변 실패", message: "답변 비교에서 실패한 에이전트를 다시 선택할 수 있습니다." });
+            }
             setLiveStatus("완료");
-            void queryClient.invalidateQueries({ queryKey: ["chat-session-messages", activeSessionId] });
-            void queryClient.invalidateQueries({ queryKey: ["chat-session-agents", activeSessionId] });
-            onHistoryChanged?.();
+            void queryClient.invalidateQueries({ queryKey: ["chat-session-messages", requestSessionId] });
+            void queryClient.invalidateQueries({ queryKey: ["chat-session-agents", requestSessionId] });
+            void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
           }
         },
         { signal: controller.signal },
       );
-      if (runId) setTrace(await getRunTrace(runId));
+      if (runId && !controller.signal.aborted) setTraceId(runId);
     } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") return;
-      assistant = error instanceof Error ? error.message : "스트림 연결에 실패했습니다.";
-      updateAssistantMessage(assistant);
+      if (controller.signal.aborted || terminal) return;
+      if (runId) {
+        const result = await getRunTrace(runId).catch(() => null);
+        if (controller.signal.aborted) return;
+        setTraceId(runId);
+        if (result?.run.status === "completed") {
+          updateAssistantMessage(result.run.final_answer, { run_id: runId });
+          setLiveStatus("완료");
+          void queryClient.invalidateQueries({ queryKey: ["chat-session-messages", requestSessionId] });
+          void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+          return;
+        }
+      }
+      if (!runId) {
+        void hub.refetch();
+        setInput(previous => previous || userInput);
+      }
+      setRetryInput(userInput);
+      const reason = error instanceof Error ? error.message : "스트림 연결에 실패했습니다.";
+      const notice = runId ? "연결이 끊어졌습니다. 실행 기록에서 결과를 확인하세요." : reason;
+      setLiveStatus(notice);
+      updateAssistantMessage(assistant ? `${assistant}\n\n${notice}` : notice, { failed: true, run_id: runId || undefined });
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
@@ -345,64 +357,55 @@ export function ChatPage({
     }
   }
 
-  function selectAgentVersions(versionIds: string[]) {
-    const agentsByVersionId = new Map<string, AgentCard>();
-    availableAgents.forEach((agent) => {
-      if (!agentsByVersionId.has(agent.version_id)) {
-        agentsByVersionId.set(agent.version_id, agent);
+  function prepareRetry(ids: string[], question: string) {
+    const agents = ids.flatMap(id => availableAgents.filter(a => a.version_id === id).slice(0, 1));
+    if (running || restoring || agents.length !== ids.length || agents.length > maxSelectedAgents) {
+      window.alert("실행 중이거나 현재 선택할 수 없는 에이전트입니다.");
+      return false;
+    }
+    if (input.trim() && input !== question && !window.confirm("작성 중인 질문을 이전 질문으로 바꿀까요?")) return false;
+    setSelected(agents);
+    setInput(question);
+    setRetryInput("");
+    requestAnimationFrame(() => composer.current?.focus());
+    return true;
+  }
+
+  async function stopReceiving() {
+    const controller = abortRef.current;
+    const id = activeRunId.current;
+    if (!controller || stopping) return;
+    if (id) {
+      setStopping(true);
+      try {
+        const result = await apiFetch<{status: string}>(`/api/runs/${id}/cancel`, { method: "POST" });
+        if (controller !== abortRef.current || result.status !== "cancelled") return;
+      } catch {
+        showToast({ kind: "warning", title: "중지 요청 실패", message: "실행 기록에서 상태를 확인하세요." });
+        return;
+      } finally {
+        setStopping(false);
       }
-    });
-    setSelected(versionIds.map((versionId) => agentsByVersionId.get(versionId)).filter(Boolean) as AgentCard[]);
+    }
+    controller.abort();
+    setTraceId(activeRunId.current);
+    setRetryInput(messages[messages.length - 2]?.content ?? "");
+    setMessages((items) => items.map((item, index) => index === items.length - 1
+      ? { ...item, failed: true, run_id: id, content: [item.content, id ? "실행을 취소했습니다." : "응답 수신을 중지했습니다."].filter(Boolean).join("\n\n") }
+      : item));
+    setRunning(false);
   }
 
   function toggleAgent(versionId: string) {
-    const agent = availableAgents.find((item) => item.version_id === versionId);
-    if (!agent) return;
-
     if (selectedVersionIds.includes(versionId)) {
-      const next = selected
-        .filter((item) => item.version_id !== versionId)
-        .map((item) => item.version_id);
-      selectAgentVersions(next);
-      showToast({
-        kind: "info",
-        title: `${agent.name} 제거됨`,
-        message: `현재 ${next.length}/${maxSelectedAgents}개 에이전트가 선택되어 있습니다.`,
-      });
+      remove(versionId);
       return;
     }
-
-    if (selected.length >= maxSelectedAgents) {
-      showToast({
-        kind: "warning",
-        title: `최대 ${maxSelectedAgents}개까지 선택할 수 있어요`,
-        message: "다른 에이전트를 제거한 뒤 다시 추가하세요.",
-        durationMs: 6000,
-      });
-      return;
+    const agent = availableAgents.find((item) => item.version_id === versionId);
+    if (agent && selected.length < maxSelectedAgents) {
+      setSelected([...selected, agent]);
+      setChanges([]);
     }
-
-    const next = [...selectedVersionIds, versionId];
-    selectAgentVersions(next);
-    showToast({
-      kind: "success",
-      title: `${agent.name} 추가됨`,
-      message: `현재 ${next.length}/${maxSelectedAgents}개 에이전트가 선택되어 있습니다.`,
-    });
-  }
-
-  function removeAgent(agent: AgentCard) {
-    remove(agent.version_id);
-    showToast({
-      kind: "info",
-      title: `${agent.name} 제거됨`,
-      message: `현재 ${selected.filter((item) => item.version_id !== agent.version_id).length}/${maxSelectedAgents}개 에이전트가 선택되어 있습니다.`,
-    });
-  }
-
-  function openAgentPicker(placement: "header" | "composer") {
-    setAgentPickerPlacement(placement);
-    setShowAgentPicker(true);
   }
 
   function toggleDateGroup(key: string) {
@@ -418,7 +421,7 @@ export function ChatPage({
   }
 
   function onComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
       event.preventDefault();
       void runChat();
     }
@@ -426,71 +429,81 @@ export function ChatPage({
 
   return (
     <div
-      className={`grid h-full min-h-0 bg-white ${
+      className={`grid h-full min-h-0 grid-cols-[minmax(0,1fr)] bg-white ${
         showSidePanel ? "xl:grid-cols-[minmax(0,1fr)_360px] 2xl:grid-cols-[minmax(0,1fr)_420px]" : ""
       }`}
     >
-      <section className="flex min-h-0 flex-col">
-        <header className="relative flex h-14 shrink-0 items-center justify-between gap-3 border-b border-slate-200 px-4">
-          <div className="min-w-0">
-            <div className="text-sm font-semibold">{isSingleAgent ? "Agent Chat" : "Multi-agent Chat"}</div>
-            <div className="truncate text-xs text-slate-500">
-              {selected.length ? selected.map(agentSelectionLabel).join(", ") : "에이전트 미선택"}
-            </div>
-          </div>
-          <div className="relative flex shrink-0 items-center gap-2">
+      <section className="flex min-h-0 min-w-0 flex-col">
+        {messages.length > 0 && (
+          <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-slate-200 px-4">
+            <h2 className="truncate text-sm font-semibold">{messages[0].content}</h2>
             <button
-              className="button h-9 px-2.5 text-xs"
-              onClick={() => {
-                setAgentPickerPlacement("header");
-                setShowAgentPicker((value) => !value);
-              }}
-            >
-              <Bot size={15} />
-              {selected.length ? `${selected.length}/${maxSelectedAgents}` : "Agent"}
-              <ChevronDown size={14} />
-            </button>
-            <button
-              className={`button h-9 px-2.5 text-xs ${showTrace ? "border-slate-900 bg-slate-900 text-white" : ""}`}
+              className="button h-9 shrink-0 text-xs"
               onClick={() => {
                 setReferencePanel(null);
                 setShowTrace((value) => !value);
               }}
-              title="Trace"
+              aria-expanded={showTrace}
             >
-              <PanelRight size={15} />
+              <PanelRight size={15} /> 실행 기록
             </button>
-            {showAgentPicker && agentPickerPlacement === "header" ? (
-              <div
-                className="absolute right-0 top-11 z-20 w-[min(28rem,calc(100vw-2rem))] border border-slate-200 bg-white p-2 shadow-lg"
-                style={{ borderRadius: 8 }}
-              >
-                <AgentPickerPanel
-                  agents={availableAgents}
-                  selectedVersionIds={selectedVersionIds}
-                  selectedCount={selected.length}
-                  maxSelectedAgents={maxSelectedAgents}
-                  onToggle={toggleAgent}
-                />
-              </div>
-            ) : null}
-          </div>
-        </header>
+          </header>
+        )}
+        {!running && <ChatReleaseNotice changes={changes}
+          onReplace={() => setPickerOpen(true)}
+          onDismiss={() => setChanges([])}
+          onReset={() => {
+            setSessionId(null);
+            onSessionChange?.(null);
+            setSelected([]);
+            setSettings(defaults);
+            setChanges([]);
+            setMessages([]);
+            setParticipants([]);
+            setTraceId(null);
+            setReferencePanel(null);
+            setShowTrace(false);
+            setStreamEvents([]);
+            setUsage("");
+            setRetryInput("");
+            setPickerOpen(true);
+          }}/>}
+        {pickerOpen && (
+          <ChatAgentPicker agents={availableAgents} selected={selectedVersionIds} limit={maxSelectedAgents}
+            favorites={shortcuts.favorites} onFavorite={shortcuts.toggleFavorite} onToggle={toggleAgent}
+            onClose={() => {
+              setPickerOpen(false);
+              requestAnimationFrame(() => composer.current?.focus());
+            }} />
+        )}
 
         <div className="min-h-0 flex-1 overflow-y-auto bg-white">
-          <div className="mx-auto flex min-h-full w-full max-w-5xl flex-col px-4 py-8 2xl:max-w-6xl">
-            {showHistoryLoading ? (
+          <div className="mx-auto flex min-h-full w-full max-w-5xl flex-col px-4 py-4 sm:py-8 2xl:max-w-6xl">
+            {restoreFailed ? (
+              <div role="alert" className="m-auto text-center text-sm text-slate-600">
+                <p>대화를 불러오지 못했습니다.</p>
+                <button className="button mt-3" onClick={() => {
+                  if (history.isError) void history.refetch();
+                  if (selection.isError && restoreAgents) void selection.refetch();
+                }}>다시 시도</button>
+              </div>
+            ) : restoring ? (
               <ChatHistoryLoading />
             ) : messages.length === 0 ? (
               <div className="flex flex-1 items-center justify-center">
                 <ChatQuickStart
                   selected={selected}
-                  maxSelectedAgents={maxSelectedAgents}
+                  modeLabel={hasAssignments ? "업무 지정" : "자동 협업"}
+                  available={availableAgents}
+                  recent={shortcuts.recent}
+                  favorites={shortcuts.favorites}
+                  hasInput={Boolean(input.trim())}
+                  onChoose={(id) => { toggleAgent(id); composer.current?.focus(); }}
                   isSingleAgent={isSingleAgent}
-                  onOpenAgentPicker={() => openAgentPicker("composer")}
+                  onOpenAgentPicker={() => setPickerOpen(true)}
                   onOpenHub={onOpenHub}
                   onOpenStudio={onOpenStudio}
-                  onUseExample={(value) => setInput(value)}
+                  onUseExample={(value) => { setInput(value); composer.current?.focus(); }}
                 />
               </div>
             ) : (
@@ -519,17 +532,13 @@ export function ChatPage({
                               streamEvents={streamEvents}
                             />
                           ) : (
-                            <ChatMessageRow
+                            <StableMessageRow
                               key={message.id ?? `${message.role}-${index}`}
                               message={message}
-                              onOpenTrace={(runId) => setTraceModalRunId(runId)}
-                              onOpenReferences={(references) => {
-                                setShowTrace(false);
-                                setReferencePanel({
-                                  messageLabel: `답변 ${index + 1}`,
-                                  references,
-                                });
-                              }}
+                              index={index}
+                              onRetryAgent={prepareRetry}
+                              onOpenTrace={setTraceModalRunId}
+                              onOpenReferences={openReferences}
                             />
                           );
                         })
@@ -544,85 +553,96 @@ export function ChatPage({
           </div>
         </div>
 
-        <div className="shrink-0 border-t border-slate-200 bg-white px-4 py-3">
-          <div className="mx-auto w-full max-w-5xl 2xl:max-w-6xl">
-            <div className="mb-2 flex min-h-7 items-center gap-2 overflow-x-auto">
-              {selected.length ? (
-                selected.map((agent) => (
+        <div className="shrink-0 bg-white px-3 pb-[max(1rem,env(safe-area-inset-bottom))] pt-2 md:px-5">
+          <div className="chat-composer mx-auto w-full max-w-4xl rounded-2xl border border-slate-300 bg-white p-2 shadow-sm">
+            {running && (
+              <div role="status" className="flex gap-3 overflow-x-auto px-2 pb-2 text-xs text-slate-600">
+                {participants.map((agent) => {
+                  const event = [...streamEvents].reverse().find((item) => item.agent_name === agent.name);
+                  const status = event ? formatStreamEvent(event).replace(agent.name, "").trim()
+                    : agentDrafts[agent.version_id] ? "작성 중" : "대기 중";
+                  return <span key={agent.version_id} className="shrink-0">{agent.name} · {status}</span>;
+                })}
+              </div>
+            )}
+            {usage && <div className="text-xs text-slate-600">{usage}</div>}
+            {retryInput && !running && !input && (
+              <button className="button mb-2 text-sm" onClick={() => {
+                setInput(retryInput);
+                setRetryInput("");
+                composer.current?.focus();
+              }}>이전 질문 다시 불러오기</button>
+            )}
+            {selected.length > 0 && (
+              <div className="mb-1 flex max-h-24 flex-wrap items-center gap-1.5 overflow-y-auto px-1 pt-1">
+                {team.map((agent, index) => (
                   <span
                     key={agent.version_id}
-                    className="inline-flex h-7 max-w-56 shrink-0 items-center gap-1.5 border border-slate-200 bg-slate-50 px-2 text-xs text-slate-700"
+                    className="inline-flex min-h-8 max-w-full items-center gap-1 border border-slate-200 bg-slate-50 pl-2 text-xs text-slate-700"
                     style={{ borderRadius: 8 }}
                   >
-                    <span className="truncate">{agentSelectionLabel(agent)}</span>
-                    <button onClick={() => removeAgent(agent)} title="제거">
+                    <span className="min-w-0 max-w-64 truncate" title={hasAssignments ? assignments![index].task : agent.name}>
+                      {hasAssignments && (index + 1) + ". "}
+                      {agentSelectionLabel(agent)}
+                      {hasAssignments && assignments![index].task && " · " + assignments![index].task}
+                    </span>
+                    <button className="grid size-8 shrink-0 place-items-center rounded-lg hover:bg-slate-200" disabled={running} onClick={() => remove(agent.version_id)} aria-label={`${agent.name} 제거`} title="제거">
                       <X size={12} />
                     </button>
                   </span>
-                ))
-              ) : (
-                <span className="inline-flex items-center gap-2 text-xs text-slate-500">
-                  에이전트 미선택
-                  <button className="button h-7 px-2 text-xs" onClick={() => openAgentPicker("composer")}>
-                    <Bot size={13} /> 에이전트 추가
-                  </button>
-                  {onOpenHub ? (
-                    <button className="button h-7 px-2 text-xs" onClick={onOpenHub}>
-                      <Building2 size={13} /> Hub
-                    </button>
-                  ) : null}
-                </span>
-              )}
-            </div>
-            {showAgentPicker && agentPickerPlacement === "composer" ? (
-              <div className="mb-2 border border-slate-200 bg-white p-2 shadow-sm" style={{ borderRadius: 8 }}>
-                <AgentPickerPanel
-                  agents={availableAgents}
-                  selectedVersionIds={selectedVersionIds}
-                  selectedCount={selected.length}
-                  maxSelectedAgents={maxSelectedAgents}
-                  onToggle={toggleAgent}
-                />
+                ))}
               </div>
-            ) : null}
-            <div className="flex items-end gap-2 border border-slate-300 bg-white p-2 shadow-sm" style={{ borderRadius: 8 }}>
-              <textarea
-                className="max-h-40 min-h-12 flex-1 resize-none border-0 bg-transparent px-2 py-2 text-sm outline-none"
-                value={input}
-                placeholder="메시지 입력"
-                onChange={(event) => setInput(event.target.value)}
-                onKeyDown={onComposerKeyDown}
-              />
-              <button
-                className="button button-primary h-10 w-10 shrink-0 p-0"
-                onClick={runChat}
-                disabled={running || !selected.length || !input.trim()}
-                title="전송"
-              >
-                <Send size={17} />
+            )}
+            <textarea
+              rows={1}
+              ref={composer}
+              className="block max-h-[min(10rem,25dvh)] min-h-12 w-full resize-none border-0 bg-transparent px-3 py-2.5 text-base placeholder:text-slate-500 md:text-sm"
+              aria-label="메시지 입력"
+              value={input}
+              placeholder={selected.length ? "메시지 입력" : "질문을 입력하세요"}
+              onChange={(event) => setInput(event.target.value)}
+              onKeyDown={onComposerKeyDown}
+            />
+            <div className="flex flex-wrap items-center gap-y-1">
+              <button className="chat-action" title="에이전트 선택" aria-haspopup="dialog"
+                aria-label={selected.length ? `선택 변경 ${selected.length}/${maxSelectedAgents}` : "보낼 에이전트 고르기"}
+                disabled={restoring || running} onClick={() => setPickerOpen(true)}>
+                <Bot size={19} />
+                <span className="hidden sm:inline">에이전트</span>
+                {selected.length > 0 && <span className="tabular-nums">{selected.length}/{maxSelectedAgents}</span>}
               </button>
+              <ChatRunControls settings={settings} onChange={setSettings} running={running} agents={availableAgents} selected={selected} />
+              {running ? (
+                <button className="ml-auto grid size-11 shrink-0 place-items-center rounded-full bg-slate-900 text-white hover:bg-slate-700" onClick={stopReceiving}
+                  disabled={stopping} aria-label="실행 중지" title="실행 중지"><Square size={16} fill="currentColor" /></button>
+              ) : (
+                <button className="ml-auto grid size-11 shrink-0 place-items-center rounded-full bg-slate-900 text-white hover:bg-slate-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600" onClick={runChat}
+                  disabled={restoring || !input.trim()} aria-label={selected.length ? "전송" : "보낼 에이전트 선택"}
+                  title={selected.length ? "전송" : "보낼 에이전트 선택"}>
+                  {selected.length || !input.trim() ? <ArrowUp size={21} /> : <BotMessageSquare size={20} />}
+                </button>
+              )}
             </div>
           </div>
         </div>
       </section>
 
       {showSidePanel ? (
-        <aside className="fixed inset-y-0 right-0 z-30 w-[min(24rem,100vw)] overflow-y-auto border-l border-slate-200 bg-[#fafaf8] p-4 shadow-xl xl:static xl:z-auto xl:w-auto xl:shadow-none">
-          <button
-            className="button mb-3 h-9 text-xs xl:hidden"
-            onClick={() => {
-              setShowTrace(false);
-              setReferencePanel(null);
-            }}
-          >
-            <X size={14} /> 닫기
-          </button>
+        <ChatSidePanel title={referencePanel ? "문서 출처" : "실행 기록"} onClose={() => {
+          setShowTrace(false);
+          setReferencePanel(null);
+        }}>
           {referencePanel ? (
             <DocumentReferencesPanel panel={referencePanel} onClose={() => setReferencePanel(null)} />
           ) : (
-            <RunTracePanel trace={trace} liveEvents={streamEvents} agentDrafts={agentDrafts} />
+            <>
+              {trace.isError && traceId && (
+                <button className="button mb-2" onClick={() => void trace.refetch()}>실행 기록 다시 불러오기</button>
+              )}
+              <RunTracePanel trace={traceId ? trace.data ?? null : null} liveEvents={streamEvents} agentDrafts={agentDrafts} />
+            </>
           )}
-        </aside>
+        </ChatSidePanel>
       ) : null}
       <RunTraceModal runId={traceModalRunId} onClose={() => setTraceModalRunId(null)} />
     </div>
@@ -632,27 +652,6 @@ export function ChatPage({
 function sessionTitle(input: string) {
   const title = input.trim().replace(/\s+/g, " ");
   return title ? title.slice(0, 48) : "새 대화";
-}
-
-function uniqueAgentCardsByVersion(agents: AgentCard[]) {
-  const seen = new Set<string>();
-  return agents.filter((agent) => {
-    if (seen.has(agent.version_id)) return false;
-    seen.add(agent.version_id);
-    return true;
-  });
-}
-
-function sameMessages(current: Message[], next: Message[]) {
-  if (current.length !== next.length) return false;
-  return current.every(
-    (message, index) =>
-      message.role === next[index].role &&
-      message.content === next[index].content &&
-      message.created_at === next[index].created_at &&
-      message.run_id === next[index].run_id &&
-      ragReferenceKey(message.rag_references) === ragReferenceKey(next[index].rag_references),
-  );
 }
 
 function normalizeRagReferences(value: unknown): RagReference[] {
@@ -720,22 +719,6 @@ function matchedLinesValue(value: unknown) {
     .filter((item): item is { line: number; text: string } => Boolean(item));
 }
 
-function ragReferenceKey(references: RagReference[] = []) {
-  return references
-    .map((reference) =>
-      [
-        reference.agent_version_id ?? "",
-        reference.prompt_asset_id,
-        reference.chunk_index,
-        reference.start_line ?? 0,
-        reference.end_line ?? 0,
-        reference.score,
-        reference.content.slice(0, 40),
-      ].join(":"),
-    )
-    .join("|");
-}
-
 function formatTerminalMessage(event: string, data: Record<string, unknown>) {
   if (event === "guardrail.blocked") {
     const stage = data.stage === "output" ? "출력" : "입력";
@@ -752,98 +735,26 @@ function formatTerminalMessage(event: string, data: Record<string, unknown>) {
   }
   const error = typeof data.error === "string" ? data.error : "";
   const errors = Array.isArray(data.errors) ? data.errors.filter((item) => typeof item === "string").join(", ") : "";
-  return error || errors || "실행이 중단되었습니다.";
-}
-
-function AgentPickerPanel({
-  agents,
-  selectedVersionIds,
-  selectedCount,
-  maxSelectedAgents,
-  onToggle,
-}: {
-  agents: AgentCard[];
-  selectedVersionIds: string[];
-  selectedCount: number;
-  maxSelectedAgents: number;
-  onToggle: (versionId: string) => void;
-}) {
-  const [query, setQuery] = useState("");
-  const selectedSet = new Set(selectedVersionIds);
-  const normalizedQuery = query.trim().toLowerCase();
-  const visibleAgents = normalizedQuery
-    ? agents.filter((agent) =>
-        [
-          agent.name,
-          agent.short_description,
-          agent.long_description,
-          agentCardMeta(agent),
-          agent.source === "mine" ? "내 작업 초안" : "공통 Hub 공식",
-        ].some((value) => value.toLowerCase().includes(normalizedQuery)),
-      )
-    : agents;
-  const sortedAgents = [...visibleAgents].sort((a, b) => {
-    const selectedDelta = Number(selectedSet.has(b.version_id)) - Number(selectedSet.has(a.version_id));
-    return selectedDelta || a.name.localeCompare(b.name, "ko-KR");
-  });
-
-  return (
-    <div>
-      <div className="mb-2 flex items-center justify-between px-2 text-xs text-slate-500">
-        <span>Agents</span>
-        <span>{selectedCount}/{maxSelectedAgents}</span>
-      </div>
-      <div className="search-field mb-2">
-        <Search className="search-field-icon" size={14} />
-        <input
-          className="input search-field-input-sm h-9 text-xs"
-          placeholder="에이전트 검색"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-        />
-      </div>
-      <div className="max-h-72 overflow-y-auto">
-        {sortedAgents.map((agent) => {
-          const checked = selectedSet.has(agent.version_id);
-          return (
-            <button
-              key={agent.version_id}
-              className="grid w-full grid-cols-[1rem_minmax(0,1fr)_auto] items-center gap-2 px-2 py-2 text-left text-sm hover:bg-slate-50"
-              style={{ borderRadius: 6 }}
-              onClick={() => onToggle(agent.version_id)}
-            >
-              <span
-                className={`flex h-4 w-4 shrink-0 items-center justify-center border ${
-                  checked ? "border-slate-900 bg-slate-900 text-white" : "border-slate-300"
-                }`}
-                style={{ borderRadius: 4 }}
-              >
-                {checked ? <Check size={12} /> : null}
-              </span>
-              <span className="min-w-0">
-                <span className="block truncate">{agentSelectionLabel(agent)}</span>
-                <span className="block truncate text-xs text-slate-500">{agent.short_description}</span>
-              </span>
-              <span className="max-w-32 truncate text-right text-xs text-slate-400">{agentCardMeta(agent)}</span>
-            </button>
-          );
-        })}
-        {!agents.length ? <div className="px-2 py-3 text-sm text-slate-500">선택할 에이전트가 없습니다.</div> : null}
-        {agents.length && !visibleAgents.length ? (
-          <div className="px-2 py-3 text-sm text-slate-500">검색 결과가 없습니다.</div>
-        ) : null}
-      </div>
-    </div>
-  );
+  const messages: Record<string, string> = {
+    runtime_timeout: "실행 제한 시간을 초과했습니다.",
+    runtime_unavailable: "실행 서버에 연결할 수 없습니다.",
+    runtime_disconnected: "실행 서버 연결이 끊어졌습니다.",
+    run_cancelled: "실행을 취소했습니다.",
+    runtime_error: "실행 중 오류가 발생했습니다.",
+    output_budget_exceeded: "출력 토큰 또는 예상 비용 한도에 도달했습니다.",
+    all_agents_failed: "모든 에이전트가 실패했습니다. 답변 비교에서 다시 선택하세요.",
+  };
+  return messages[error || errors] || error || errors || "실행이 중단되었습니다.";
 }
 
 function ChatHistoryLoading() {
   return (
     <div className="flex flex-1 items-center justify-center">
-      <div className="w-full max-w-xl text-center">
-        <div className="mx-auto mb-3 h-10 w-10 animate-pulse border border-slate-200 bg-slate-100" style={{ borderRadius: 8 }} />
-        <div className="mx-auto h-6 w-48 animate-pulse bg-slate-100" style={{ borderRadius: 6 }} />
-        <div className="mx-auto mt-3 h-4 w-64 animate-pulse bg-slate-100" style={{ borderRadius: 6 }} />
+      <div className="w-full max-w-xl text-center" role="status">
+        <span className="sr-only">대화를 불러오는 중입니다.</span>
+        <div className="mx-auto mb-3 h-10 w-10 motion-safe:animate-pulse border border-slate-200 bg-slate-100" style={{ borderRadius: 8 }} />
+        <div className="mx-auto h-6 w-48 motion-safe:animate-pulse bg-slate-100" style={{ borderRadius: 6 }} />
+        <div className="mx-auto mt-3 h-4 w-64 max-w-full motion-safe:animate-pulse bg-slate-100" style={{ borderRadius: 6 }} />
       </div>
     </div>
   );
@@ -936,12 +847,14 @@ function PendingAssistantRow({
         </div>
         <div className="mt-2 truncate text-xs text-slate-500">{agentSummary}</div>
         <div className="mt-3 flex items-center gap-2">
-          <span className="h-1.5 w-1.5 animate-pulse bg-slate-900" style={{ borderRadius: 999 }} />
-          <span className="h-1.5 w-1.5 animate-pulse bg-slate-400 [animation-delay:150ms]" style={{ borderRadius: 999 }} />
-          <span className="h-1.5 w-1.5 animate-pulse bg-slate-300 [animation-delay:300ms]" style={{ borderRadius: 999 }} />
+          <span className="h-1.5 w-1.5 motion-safe:animate-pulse bg-slate-900" style={{ borderRadius: 999 }} />
+          <span className="h-1.5 w-1.5 motion-safe:animate-pulse bg-slate-400 [animation-delay:150ms]" style={{ borderRadius: 999 }} />
+          <span className="h-1.5 w-1.5 motion-safe:animate-pulse bg-slate-300 [animation-delay:300ms]" style={{ borderRadius: 999 }} />
           {latestEvent ? <span className="truncate text-xs text-slate-500">{formatStreamEvent(latestEvent)}</span> : null}
         </div>
-        {recentEvents.length ? (
+        {streamEvents.some(e => e.tool_type === "rag" || e.tool_type === "grep")
+          ? <DocumentProgress events={streamEvents} />
+          : recentEvents.length ? (
           <div className="mt-3 flex flex-wrap gap-1.5">
             {recentEvents.map((event) => (
               <span

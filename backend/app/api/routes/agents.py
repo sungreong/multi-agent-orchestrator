@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette import status
 
 from app.core.database import get_session
 from app.core.errors import ApiError
 from app.core.security import get_current_user, get_request_id
+from app.models.agent import PublishRequest
 from app.models.user import User
 from app.repositories.agent_repository import AgentRepository
+from app.schemas.admin import PublishRequestRead
 from app.schemas.agent import (
     AgentCloneRequest,
     AgentCreate,
@@ -17,6 +22,7 @@ from app.schemas.agent import (
     AgentDraftUpdate,
     AgentRead,
     CompiledPromptPreview,
+    DocumentLabels,
     GrepSearchRequest,
     GrepSearchResponse,
     PromptAssetModeUpdate,
@@ -28,16 +34,14 @@ from app.schemas.agent import (
     RagSearchResponse,
     TestRunRequest,
 )
-from app.schemas.admin import PublishRequestRead
 from app.schemas.common import MessageResponse
 from app.schemas.tool import AgentToolAssignment
 from app.services.agent_clone_service import AgentCloneService
 from app.services.agent_service import AgentService
 from app.services.prompt_compile_service import PromptCompileService
+from app.services.prompt_file_service import PromptFileService
 from app.services.system_settings_service import SystemSettingsService
 from app.services.tool_service import ToolService
-from sqlalchemy import select
-from app.models.agent import PublishRequest
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
 
@@ -85,6 +89,14 @@ async def list_mine(
     user: User = Depends(get_current_user),
 ) -> list:
     return await AgentRepository(session).list_mine(user.id)
+
+
+@router.get("/mine/publish-requests", response_model=list[PublishRequestRead])
+async def my_publish_requests(
+    session: Annotated[AsyncSession, Depends(get_session)], user: Annotated[User, Depends(get_current_user)]
+):
+    stmt = select(PublishRequest).where(PublishRequest.requested_by == user.id).order_by(PublishRequest.created_at.desc())
+    return list(await session.scalars(stmt))
 
 
 @router.get("/{agent_id}", response_model=AgentRead)
@@ -139,6 +151,8 @@ async def upload_prompt_asset(
     request: Request,
     file: UploadFile = File(...),
     usage_mode: str = Form("rag"),
+    version_tag: Annotated[str, Form(max_length=50)] = "",
+    keywords: Annotated[list[str] | None, Form()] = None,
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ):
@@ -150,6 +164,10 @@ async def upload_prompt_asset(
         content = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ApiError("invalid_asset_encoding", "Prompt assets must be UTF-8 text") from exc
+    try:
+        labels = DocumentLabels(version_tag=version_tag, keywords=keywords or [])
+    except ValueError as exc:
+        raise ApiError("invalid_labels", "키워드는 최대 20개, 각각 40자까지 입력하세요.") from exc
     return await AgentService(session).upload_prompt_asset(
         user,
         agent_id,
@@ -157,6 +175,7 @@ async def upload_prompt_asset(
         content,
         get_request_id(request),
         usage_mode=usage_mode,
+        labels=labels,
     )
 
 
@@ -176,6 +195,7 @@ async def create_text_prompt_asset(
         payload.content,
         payload.usage_mode,
         get_request_id(request),
+        labels=payload.labels,
     )
 
 
@@ -259,7 +279,7 @@ async def search_grep(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ):
-    version, matches, keywords = await AgentService(session).search_markdown_grep(
+    version, matches, keywords, next_offset = await AgentService(session).search_markdown_grep(
         user,
         agent_id,
         payload.query,
@@ -269,8 +289,10 @@ async def search_grep(
         match_mode=payload.match_mode,
         context_lines=payload.context_lines,
         max_results=payload.max_results,
+        offset=payload.offset,
     )
     return GrepSearchResponse(
+        next_offset=next_offset,
         agent_id=agent_id,
         version_id=version.id,
         query=payload.query,
@@ -356,7 +378,39 @@ async def create_publish_request(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ):
-    return await AgentService(session).create_publish_request(user, agent_id, get_request_id(request), payload.note)
+    return await AgentService(session).create_publish_request(
+        user, agent_id, get_request_id(request), payload.note, payload.documents,
+        expected_draft_id=payload.expected_draft_id, expected_published_id=payload.expected_published_id,
+    )
+
+
+@router.get("/{agent_id}/versions/{version_id}/release-content")
+async def release_content(
+    agent_id: str,
+    version_id: str,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    if user.role == "operator":
+        agent = await AgentRepository(session).get_agent(agent_id)
+        if not agent:
+            raise ApiError("not_found", "Agent not found", 404)
+        if agent.owner_user_id != user.id and version_id != agent.current_published_version_id:
+            submitted = await session.scalar(select(PublishRequest.id).where(
+                PublishRequest.agent_id == agent_id, PublishRequest.agent_version_id == version_id,
+            ))
+            if not submitted:
+                raise ApiError("forbidden", "검토 대상 버전만 확인할 수 있습니다.", 403)
+    else:
+        agent = await AgentService(session).require_agent_access(user, agent_id)
+    version = next((item for item in agent.versions if item.id == version_id), None)
+    if not version:
+        raise ApiError("not_found", "검토할 버전이 없습니다.", 404)
+    files = PromptFileService()
+    return {
+        "system_prompt": files.read_version_system_prompt(version),
+        "documents": {asset.id: files.read_prompt_asset(asset) for asset in version.prompt_assets},
+    }
 
 
 @router.get("/{agent_id}/publish-requests", response_model=list[PublishRequestRead])

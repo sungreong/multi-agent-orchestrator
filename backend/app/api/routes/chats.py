@@ -1,21 +1,20 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Request
-from sqlalchemy import case
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_session
-from app.core.security import get_current_user, get_request_id
 from app.core.errors import ApiError
+from app.core.security import get_current_user, get_request_id
 from app.models.chat import ChatMessage, ChatSession
 from app.models.user import User
 from app.schemas.agent import AgentCard
 from app.schemas.chat import (
-    ChatSessionBulkDelete,
-    ChatSessionBulkDeleteRead,
     ChatMessageRead,
     ChatSessionAgentsRead,
+    ChatSessionBulkDelete,
+    ChatSessionBulkDeleteRead,
     ChatSessionCreate,
     ChatSessionRead,
 )
@@ -46,10 +45,7 @@ async def list_chat_sessions(
         .order_by(ChatSession.updated_at.desc())
     )
     chat_sessions = list((await session.scalars(stmt)).all())
-    agents_by_session = await RunService(session).list_latest_agent_cards_by_session_ids(
-        [item.id for item in chat_sessions],
-        user=user,
-    )
+    agents_by_session = await RunService(session).list_session_agent_cards(chat_sessions, user)
     return [
         ChatSessionRead.model_validate(item).model_copy(
             update={
@@ -72,12 +68,7 @@ async def list_chat_messages(
     chat_session = await session.get(ChatSession, session_id)
     if chat_session is None or chat_session.owner_user_id != user.id:
         raise ApiError("not_found", "Chat session not found", status_code=404)
-    role_order = case((ChatMessage.role == "user", 0), (ChatMessage.role == "assistant", 1), else_=2)
-    stmt = (
-        select(ChatMessage)
-        .where(ChatMessage.session_id == session_id)
-        .order_by(ChatMessage.created_at.asc(), role_order.asc(), ChatMessage.id.asc())
-    )
+    stmt = RunService.message_query(session_id)
     return list((await session.scalars(stmt)).all())
 
 

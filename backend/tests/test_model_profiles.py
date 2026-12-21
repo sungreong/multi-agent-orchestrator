@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from release_fixtures import approved_agent
+
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -13,7 +15,7 @@ from app.models.model_profile import ModelProfile
 from app.models.run import AgentRunAgent
 from app.models.user import User
 from app.schemas.agent import AgentCreate, AgentDraftUpdate
-from app.schemas.model_profile import ModelProfileCreate, ModelProfileTestRequest
+from app.schemas.model_profile import ModelProfileCreate, ModelProfileTestRequest, ModelProfileUpdate
 from app.services.agent_service import AgentService
 from app.services.model_profile_service import ModelProfileService
 from app.services.publish_service import PublishService
@@ -226,13 +228,14 @@ async def test_admin_can_register_internal_vllm_profile_for_catalog(session) -> 
 async def test_direct_api_key_is_available_to_runtime_without_api_exposure(session) -> None:
     admin = await make_admin(session)
     service = ModelProfileService(session)
+    test_key = "sk-" + "test-only"
     profile = await service.create_profile(
         admin,
         ModelProfileCreate(
             name="Direct OpenAI",
             provider="openai",
             model_name="gpt-direct",
-            api_key_value="test-openai-direct-profile",
+            api_key_value=test_key,
             is_active=True,
         ),
         "req-direct-key",
@@ -251,7 +254,7 @@ async def test_direct_api_key_is_available_to_runtime_without_api_exposure(sessi
     assert profile.has_api_key is True
     assert snapshot["has_api_key"] is True
     assert "api_key_value" not in snapshot
-    assert runtime_config["effective_api_key_value"] == "test-openai-direct-profile"
+    assert runtime_config["effective_api_key_value"] == test_key
     assert runtime_config["effective_api_key_env_name"] == ""
 
 
@@ -509,7 +512,7 @@ async def test_admin_official_agent_requires_registered_model_when_profiles_exis
     )
 
     with pytest.raises(ApiError) as invalid:
-        await PublishService(session).create_official_agent(
+        await approved_agent(session,
             admin,
             AgentCreate(
                 name="미등록 모델",
@@ -522,7 +525,7 @@ async def test_admin_official_agent_requires_registered_model_when_profiles_exis
             "req-invalid",
         )
 
-    agent = await PublishService(session).create_official_agent(
+    agent = await approved_agent(session,
         admin,
         AgentCreate(
             name="등록 모델",
@@ -597,3 +600,34 @@ async def test_run_snapshot_keeps_declared_and_effective_model(session) -> None:
     assert link.snapshot_json["runtime_model"]["declared_model_name"] == "claude-a"
     assert link.snapshot_json["runtime_model"]["effective_model_name"] == "gpt-b"
     assert link.snapshot_json["runtime_model"]["model_override_applied"] is True
+
+
+@pytest.mark.asyncio
+async def test_profile_credentials_and_default_protection(session, monkeypatch):
+    service = ModelProfileService(session)
+    admin = await make_admin(session)
+    config = dict(name="Chat model", provider="openai", model_name="custom", base_url="https://api.openai.com/v1")
+    model = await service.create_profile(admin, ModelProfileCreate(
+        **config, api_key_value="sk-test-private", is_active=True), "add")
+    with pytest.raises(ApiError, match="기본"):
+        await service.delete_profile(admin, model.id, "delete")
+    with pytest.raises(ApiError, match="기본"):
+        await service.update_profile(admin, model.id, ModelProfileUpdate(model_type="embedding"), "change")
+    with pytest.raises(ApiError, match="키를 다시"):
+        await service.update_profile(admin, model.id, ModelProfileUpdate(base_url="https://models.example.com"), "change")
+
+    received = []
+
+    def client(agent):
+        received.append(agent["effective_api_key_value"])
+        raise ValueError("sk-test-private")
+
+    monkeypatch.setattr("app.services.model_profile_service.get_llm_client", client)
+    for fields in ({}, {"api_key_value": "", "api_key_env_name": "NEW_KEY"}, {"api_key_value": ""}):
+        result = await service.test_profile(admin, ModelProfileTestRequest(**config, **fields, profile_id=model.id))
+        assert not result["ok"] and "sk-test-private" not in str(result)
+    assert received == ["sk-test-private", "", ""]
+    result = await service.test_profile(admin, ModelProfileTestRequest(**config, model_type="embedding"))
+    assert "외부 임베딩 API를 호출하지 않습니다" in result["output"]
+    updated = await service.update_profile(admin, model.id, ModelProfileUpdate(api_key_env_name="NEW_KEY"), "env")
+    assert not updated.has_api_key

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -26,7 +27,11 @@ def normalize_example_questions(value: list[str] | None) -> list[str]:
     return items
 
 
+SearchMode = Literal["auto", "quick", "exact", "deep"]
+
+
 class AgentCreate(BaseModel):
+    search_mode: SearchMode = "auto"
     name: str = Field(min_length=2, max_length=255)
     short_description: str = Field(default="", max_length=500)
     long_description: str = ""
@@ -59,6 +64,7 @@ class AgentDraftRestoreRequest(BaseModel):
 
 
 class AgentDraftUpdate(BaseModel):
+    search_mode: SearchMode | None = None
     name: str | None = Field(default=None, min_length=2, max_length=255)
     short_description: str | None = Field(default=None, max_length=500)
     long_description: str | None = None
@@ -78,7 +84,30 @@ class AgentDraftUpdate(BaseModel):
         return normalize_example_questions(value)
 
 
+class DocumentLabels(BaseModel):
+    version_tag: str = Field(default="", max_length=50)
+    keywords: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("version_tag")
+    @classmethod
+    def clean_tag(cls, value):
+        return value.strip()
+
+    @field_validator("keywords")
+    @classmethod
+    def clean_keywords(cls, values):
+        unique = {}
+        for value in values:
+            term = value.strip()
+            if len(term) > 40:
+                raise ValueError("키워드는 각각 40자까지 입력하세요.")
+            if term:
+                unique.setdefault(term.casefold(), term)
+        return list(unique.values())
+
+
 class PromptAssetRead(OrmModel):
+    document_meta: dict = Field(default_factory=dict)
     id: str
     file_name: str
     file_type: str
@@ -105,12 +134,12 @@ class AgentVersionRead(OrmModel):
     model_name: str
     temperature: float
     max_output_tokens: int
-    runtime_config_json: dict = {}
+    runtime_config_json: dict = Field(default_factory=dict)
     example_questions: list[str] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
-    prompt_assets: list[PromptAssetRead] = []
-    tools: list[ToolSummary] = []
+    prompt_assets: list[PromptAssetRead] = Field(default_factory=list)
+    tools: list[ToolSummary] = Field(default_factory=list)
 
 
 class AgentRead(OrmModel):
@@ -124,7 +153,7 @@ class AgentRead(OrmModel):
     current_published_version_id: str | None
     created_at: datetime
     updated_at: datetime
-    versions: list[AgentVersionRead] = []
+    versions: list[AgentVersionRead] = Field(default_factory=list)
 
 
 class AgentCard(BaseModel):
@@ -152,7 +181,30 @@ class CompiledPromptPreview(BaseModel):
     prompt_asset_count: int
 
 
+class DocumentManifestItem(BaseModel):
+    expected_revision: str | None = None
+    file_name: str
+    checksum: str
+    usage_mode: str
+
+
+class DocumentEdit(BaseModel):
+    labels: DocumentLabels | None = None
+    expected_revision: str | None = None
+    version_id: str
+    asset_id: str | None = None
+    checksum: str | None = None
+    usage_mode: str | None = None
+    content: str = Field(default="", max_length=500000)
+    note: str = Field(default="", max_length=500)
+    reason: str = Field(default="", max_length=500)
+    revision_id: int | None = Field(default=None, ge=1)
+
+
 class PublishRequestCreate(BaseModel):
+    expected_draft_id: str | None = None
+    expected_published_id: str | None = None
+    documents: list[DocumentManifestItem] | None = None
     note: str = Field(default="", max_length=500)
 
 
@@ -186,6 +238,7 @@ class RagSearchResponse(BaseModel):
 
 
 class GrepSearchRequest(BaseModel):
+    offset: int = Field(default=0, ge=0, le=10000000)
     query: str = Field(min_length=1, max_length=1000)
     version_id: str | None = None
     prompt_asset_ids: list[str] = Field(default_factory=list, max_length=500)
@@ -208,6 +261,7 @@ class GrepSearchMatch(BaseModel):
 
 
 class GrepSearchResponse(BaseModel):
+    next_offset: int | None = None
     agent_id: str
     version_id: str
     query: str
@@ -216,6 +270,7 @@ class GrepSearchResponse(BaseModel):
 
 
 class PromptAssetTextCreate(BaseModel):
+    labels: DocumentLabels | None = None
     title: str = Field(default="context.md", min_length=1, max_length=255)
     content: str = Field(min_length=1, max_length=500000)
     file_type: str = "md"

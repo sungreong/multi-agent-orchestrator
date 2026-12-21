@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from release_fixtures import approved_agent
+
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -21,7 +23,6 @@ from app.services.builtin_tools import (
 )
 from app.services.markdown_context_search_service import MARKDOWN_CONTEXT_SEARCH_INPUT_SCHEMA
 from app.services.model_profile_service import ModelProfileService
-from app.services.publish_service import PublishService
 from app.services.run_service import RunService
 from app.services.system_settings_service import SystemSettingsService
 
@@ -82,7 +83,7 @@ async def test_runtime_settings_drive_chat_selection_limit(session) -> None:
     )
     agents = []
     for index in range(3):
-        agent = await PublishService(session).create_official_agent(
+        agent = await approved_agent(session,
             admin,
             AgentCreate(
                 name=f"설정 한도 에이전트 {index}",

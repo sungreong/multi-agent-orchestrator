@@ -52,6 +52,7 @@ describe("ToolMultiSelect", () => {
 
     expect(html).toContain("질문 의미와 가까운 문서 청크 검색");
     expect(html).toContain("정확 키워드의 줄과 제목 문맥 검색");
+    expect(html).toContain("문서 버전·이력");
   });
 
   it("shows tool groups for bulk selection", () => {

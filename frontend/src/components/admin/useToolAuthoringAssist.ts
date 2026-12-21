@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { streamPost } from "../../api/client";
+import { runStudioTest } from "../../api/workspaceRuns";
 import type { ToolRuntimeInfo, ToolScriptValidationResult } from "../../api/endpoints";
 import type { Agent, ToolExecutionStrategy } from "../../types/domain";
 import type { ToastKind } from "../../stores/toastStore";
@@ -95,9 +95,7 @@ export function useToolAuthoringAssist(args: ToolAuthoringAssistArgs) {
     let output = "";
     let streamFailure = "";
     try {
-      await streamPost(
-        "/api/chat/runs/stream",
-        {
+      await runStudioTest({
           input_message: input,
           selected_agent_ids: toolAuthoringAgents.map((agent) => agent.id),
           execution_mode: toolAuthoringAgents.length > 1 ? "all_selected_multi_agent" : "single_agent",

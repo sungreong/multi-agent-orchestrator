@@ -2,10 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from typing import Any
 
 from langgraph.config import get_stream_writer
+
+# Nested LangChain graphs install a private writer, so preserve the parent chat stream.
+chat_writer: ContextVar[Callable | None] = ContextVar("chat_writer", default=None)
+
+
+def current_writer() -> Callable | None:
+    try:
+        return chat_writer.get() or get_stream_writer()
+    except RuntimeError:
+        return None
 
 
 def emit_runtime_event(
@@ -16,9 +27,8 @@ def emit_runtime_event(
     node: str | None = None,
 ) -> None:
     """Emit a LangGraph custom stream event when running under graph.astream()."""
-    try:
-        writer = get_stream_writer()
-    except RuntimeError:
+    writer = current_writer()
+    if writer is None:
         return
 
     payload = dict(data or {})

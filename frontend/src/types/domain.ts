@@ -2,7 +2,7 @@ export type User = {
   id: string;
   email: string;
   display_name: string;
-  role: "user" | "admin";
+  role: "user" | "operator" | "admin";
   status: "active" | "inactive";
   auth_provider: string;
   department?: string | null;
@@ -20,7 +20,7 @@ export type SignupRequest = {
   id: string;
   email: string;
   display_name: string;
-  requested_role: "user" | "admin";
+  requested_role: "user" | "operator" | "admin";
   status: "pending" | "approved" | "rejected";
   department?: string | null;
   reviewed_by_user_id?: string | null;
@@ -52,6 +52,7 @@ export type AgentVersion = {
 };
 
 export type PromptAsset = {
+  document_meta?: { version_tag?: string; keywords?: string[]; registered_at?: string; modified_at?: string };
   id: string;
   file_name: string;
   file_type: string;
@@ -112,6 +113,7 @@ export type GrepSearchMatch = {
 };
 
 export type GrepSearchResponse = {
+  next_offset?: number | null;
   agent_id: string;
   version_id: string;
   query: string;

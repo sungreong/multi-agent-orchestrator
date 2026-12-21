@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { moveAssignment, sameTeam } from "../components/TeamAssignments";
+import { useAuthStore } from "./authStore";
 import type { AgentCard } from "../types/domain";
 import { useSelectedAgentsStore } from "./selectedAgentsStore";
 
@@ -21,6 +23,12 @@ afterEach(() => {
 });
 
 describe("selectedAgentsStore", () => {
+  it("clears private agent selections at logout", () => {
+    useSelectedAgentsStore.getState().add(makeAgent(1));
+    useAuthStore.getState().logout();
+    expect(useSelectedAgentsStore.getState().selected).toEqual([]);
+  });
+
   it("stores multi-selected agents in order and caps them at five", () => {
     const agents = Array.from({ length: 6 }, (_, index) => makeAgent(index + 1));
 
@@ -33,6 +41,19 @@ describe("selectedAgentsStore", () => {
       "agent-4",
       "agent-5",
     ]);
+  });
+
+  it("deduplicates restored teams before applying the limit and keeps assignments bound to versions", () => {
+    const team = [makeAgent(1), makeAgent(2)];
+    const store = useSelectedAgentsStore.getState();
+    store.setMaxSelectedAgents(2);
+    store.setSelected([team[0], ...team]);
+    expect(useSelectedAgentsStore.getState().selected).toEqual(team);
+    const rows = team.map(a => ({ version_id: a.version_id, task: a.name }));
+    const reordered = moveAssignment(rows, 1, -1);
+    expect(reordered[0]).toEqual(rows[1]);
+    expect(sameTeam(reordered, team)).toBe(true);
+    expect(sameTeam(reordered, [team[0], makeAgent(3)])).toBe(false);
   });
 
   it("does not add duplicate selected versions", () => {

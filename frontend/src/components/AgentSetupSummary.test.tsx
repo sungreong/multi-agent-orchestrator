@@ -57,8 +57,8 @@ describe("AgentSetupSummary", () => {
   it("renders user and developer registration mode surfaces", () => {
     const html = renderToStaticMarkup(
       <>
-        <AgentModeToggle mode="user" canUseDeveloperMode onChange={() => undefined} />
-        <AgentSetupGuide mode="developer" isAdmin />
+        <AgentModeToggle mode="user" onChange={() => undefined} />
+        <AgentSetupGuide mode="developer" />
         <ModelSummaryCard provider="openai" modelName="gpt-4o-mini" temperature={0.2} maxTokens={300} />
       </>,
     );
@@ -66,6 +66,8 @@ describe("AgentSetupSummary", () => {
     expect(html).toContain("심플 작성");
     expect(html).toContain("심화 설계");
     expect(html).toContain("심화 설계 흐름");
+    expect(html).toContain('aria-pressed="true"');
+    expect(html).toContain('aria-pressed="false"');
     expect(html).toContain("운영 모델");
     expect(html).toContain("gpt-4o-mini");
   });

@@ -1,3 +1,4 @@
+import type { User as Account } from "../types/domain";
 import { apiFetch } from "./client";
 import type {
   Agent,
@@ -39,7 +40,9 @@ function withQuery(path: string, params: Record<string, string | number | undefi
   return query ? `${path}?${query}` : path;
 }
 
-export async function mockLogin(role: "user" | "admin", email?: string) {
+export const listAssignees = () => apiFetch<Pick<Account, "id" | "display_name" | "role">[]>("/api/admin/assignees");
+
+export async function mockLogin(role: Account["role"], email?: string) {
   return apiFetch<{ access_token: string; user: User }>("/api/auth/mock-login", {
     method: "POST",
     body: JSON.stringify({ role, email: email?.trim() || undefined }),
@@ -100,6 +103,7 @@ export const updateAgentDraft = (
     system_prompt: string;
     model_provider: string;
     model_name: string;
+    search_mode: string;
     temperature: number;
     max_output_tokens: number;
     tool_ids: string[];
@@ -119,14 +123,16 @@ export const deleteAgent = (agentId: string) =>
   apiFetch<Agent>(`/api/agents/${agentId}`, {
     method: "DELETE",
   });
-export const deletePromptAsset = (assetId: string) =>
+export const deletePromptAsset = (assetId: string, checksum?: string) =>
   apiFetch<{ message: string }>(`/api/prompt-assets/${assetId}`, {
     method: "DELETE",
+    headers: checksum ? { "If-Match": `"${checksum}"` } : undefined,
   });
 export const createTextPromptAsset = (
   agentId: string,
   payload: {
     title: string;
+    labels?: { version_tag: string; keywords: string[] };
     content: string;
     file_type: "md" | "txt";
     usage_mode: "prompt_context" | "rag";
@@ -172,6 +178,7 @@ export const searchAgentGrep = (
     match_mode?: "any" | "all";
     context_lines?: number;
     max_results?: number;
+    offset?: number;
   },
 ) =>
   apiFetch<GrepSearchResponse>(`/api/agents/${agentId}/grep/search`, {
@@ -205,7 +212,7 @@ export const approveSignupRequest = (
   requestId: string,
   payload: {
     display_name?: string;
-    role: "user" | "admin";
+    role: Account["role"];
     department?: string | null;
     comment?: string;
   },
@@ -232,6 +239,7 @@ export const listAdminAuditLogs = (params: {
   since_days: number;
   action?: string;
   entity_type?: string;
+  entity_id?: string;
   actor_user_id?: string;
   request_id?: string;
   limit?: number;
@@ -485,7 +493,7 @@ export const assignAgentTools = (agentId: string, toolIds: string[]) =>
 export const createAdminUser = (payload: {
   email: string;
   display_name: string;
-  role: "user" | "admin";
+  role: Account["role"];
   department?: string;
 }) =>
   apiFetch<User>("/api/admin/users", {
@@ -494,7 +502,7 @@ export const createAdminUser = (payload: {
   });
 export const updateAdminUser = (
   userId: string,
-  payload: { display_name?: string; role?: "user" | "admin"; department?: string | null },
+  payload: { display_name?: string; role?: Account["role"]; department?: string | null },
 ) =>
   apiFetch<User>(`/api/admin/users/${userId}`, {
     method: "PATCH",
@@ -569,8 +577,9 @@ export const deleteAdminAgent = (agentId: string) =>
   apiFetch<Agent>(`/api/admin/agents/${agentId}`, {
     method: "DELETE",
   });
-export const createChatSession = (title: string) =>
+export const createChatSession = (title: string, signal?: AbortSignal) =>
   apiFetch<ChatSession>("/api/chat-sessions", {
+    signal,
     method: "POST",
     body: JSON.stringify({ title }),
   });

@@ -8,7 +8,20 @@ from langgraph.graph import END
 from langgraph.types import Send
 
 from app.agent_runtime.agent_io import FOLLOW_UP_CONTEXT_RULE
+from app.agent_runtime.budget import BudgetExceeded
 from app.agent_runtime.cache import exact_cache_key, get_runtime_exact_cache
+from app.agent_runtime.execution_modes import (
+    DECISION_MODES,
+    TEMPLATES,
+    results_in_plan_order,
+    usable_results,
+    complete_plan_for_mode,
+    finish_target,
+    forces_all_agents,
+    resolve_effective_mode,
+    strategy_for_mode,
+)
+from app.agent_runtime.graph_templates import ROLES, manage_team, next_stage
 from app.agent_runtime.harness import (
     compile_agent_contracts,
     record_harness_decision,
@@ -26,7 +39,7 @@ EXECUTION_STRATEGY_PARALLEL = "parallel"
 EXECUTION_STRATEGY_SEQUENTIAL = "sequential"
 
 
-def load_agents(state: RuntimeState) -> dict:
+async def load_agents(state: RuntimeState) -> dict:
     emit_runtime_event("step.started", {"step": "load_agents"}, state=state, node="load_agents")
     agents = state.get("selected_agent_versions", [])
     if not agents:
@@ -37,7 +50,16 @@ def load_agents(state: RuntimeState) -> dict:
             node="load_agents",
         )
         return {"errors": ["no_agents_selected"]}
-    mode = "single_agent" if len(agents) == 1 else "all_selected_multi_agent"
+    # 신규 모드(auto/parallel/...)는 유지하고, 레거시 값/단일 에이전트는 기존 규칙을 그대로 따른다.
+    mode = resolve_effective_mode(state.get("execution_mode"), len(agents))
+    reason = ""
+    decisions = []
+    if mode == "auto_graph":
+        mode, reason, agents, source = await manage_team(state, _planner_agent(state), get_llm_client)
+        decisions.append(record_harness_decision(
+            stage="team_management", source=source, outcome=mode, reason=reason,
+            state=state, node="load_agents", metadata={"order": [a["version_id"] for a in agents]},
+        ))
     agent_contracts, contract_decision = compile_agent_contracts(
         agents,
         state=state,
@@ -49,6 +71,7 @@ def load_agents(state: RuntimeState) -> dict:
             "step": "load_agents",
             "selected_count": len(agents),
             "execution_mode": mode,
+            "template_reason": reason,
             "contract_count": len(agent_contracts),
         },
         state=state,
@@ -56,8 +79,10 @@ def load_agents(state: RuntimeState) -> dict:
     )
     return {
         "execution_mode": mode,
+        "template_reason": reason,
         "agent_contracts": agent_contracts,
-        "harness_decisions": [contract_decision],
+        "selected_agent_versions": agents,
+        "harness_decisions": [*decisions, contract_decision],
     }
 
 
@@ -74,14 +99,56 @@ async def planner(state: RuntimeState) -> dict:
     strategy = EXECUTION_STRATEGY_PARALLEL
     raw_output = ""
     fallback_reason = ""
-    try:
-        raw_output = await _call_llm_planner(state)
-        tasks, strategy = _parse_planner_output(raw_output, state)
-    except Exception as exc:  # noqa: BLE001 - planner fallback keeps runtime usable.
+    mode = state.get("execution_mode")
+    assignments = state.get("runtime_settings", {}).get("agent_assignments") or []
+    assignment_source = "user_assignment"
+    if not assignments and (mode in TEMPLATES or mode in DECISION_MODES or state.get("template_reason")):
+        assignments = [{"version_id": a["version_id"], "task": ""} for a in state["selected_agent_versions"]]
+        assignment_source = "graph_template" if mode in TEMPLATES else "mode_plan"
+    if assignments:
+        agents_by_id = {a["version_id"]: a for a in state["selected_agent_versions"]}
+        ids = [row["version_id"] for row in assignments]
+        if len(ids) != len(agents_by_id) or set(ids) != set(agents_by_id) or not forces_all_agents(mode):
+            raise ValueError("invalid_agent_assignments")
         tasks = []
-        fallback_reason = str(exc) or exc.__class__.__name__
+        strategy = "staged" if mode in TEMPLATES else strategy_for_mode(mode, strategy)
+        for index, row in enumerate(assignments, 1):
+            task = row.get("task", "").strip()
+            question = state["input_message"]
+            if task:
+                question += "\n\n사용자가 이 에이전트에 맡긴 업무\n" + task
+            if mode == "majority_vote":
+                question += "\n원 질문에 독립적으로 답하고 마지막 줄에 '최종 선택: <선택지>' 형식으로 선택지 기호나 짧은 결론 하나만 쓰세요. 불확실하면 '기권'으로 끝내세요."
+            elif mode == "judge":
+                question += "\n원 질문 전체에 독립적으로 답하고 근거와 한계를 명시하세요."
+            elif mode == "refine":
+                question += "\n원 질문의 답변 초안을 작성하세요." if index == 1 else "\n원 질문의 핵심 사실, 근거와 예외를 독립적으로 검토하세요."
+            if index > 1 and strategy == EXECUTION_STRATEGY_SEQUENTIAL:
+                question += "\n앞 단계에서 확인된 결과를 참고하고 불확실한 부분은 구분하세요."
+            tasks.append(_task_for_agent(
+                state["input_message"], agents_by_id[row["version_id"]], order=index,
+                reason=assignment_source, question=question,
+            ))
+    else:
+        try:
+            raw_output = await _call_llm_planner(state)
+            tasks, strategy = _parse_planner_output(raw_output, state)
+        except BudgetExceeded:
+            raise
+        except Exception as exc:  # noqa: BLE001 - planner failures use deterministic routing.
+            tasks = []
+            fallback_reason = str(exc) or exc.__class__.__name__
 
-    if not tasks:
+    if forces_all_agents(mode) and not assignments:
+        agents = state["selected_agent_versions"]
+        tasks = complete_plan_for_mode(
+            mode, agents, tasks,
+            lambda agent, order, question: _task_for_agent(
+                state["input_message"], agent, order=order, reason=f"mode_{mode}", question=question,
+            ),
+        )
+        strategy = strategy_for_mode(mode, strategy)
+    elif not tasks:
         tasks = _heuristic_tasks(state)
         strategy = _heuristic_strategy(state["input_message"], tasks)
         fallback_reason = fallback_reason or "empty_or_invalid_llm_plan"
@@ -98,12 +165,12 @@ async def planner(state: RuntimeState) -> dict:
                 state=state,
                 node="planner",
                 task=task,
-                metadata={"source": "planner", "execution_strategy": strategy},
+                metadata={"source": assignment_source if assignments else "planner", "execution_strategy": strategy},
             )
         )
     planner_decision = record_harness_decision(
         stage="planner",
-        source="heuristic_planner" if fallback_reason else "llm_planner",
+        source=assignment_source if assignments else "heuristic_planner" if fallback_reason else "llm_planner",
         outcome="fallback_planned" if fallback_reason else "planned",
         reason=fallback_reason,
         state=state,
@@ -183,7 +250,7 @@ def router(state: RuntimeState) -> dict:
 
 def route_after_router(state: RuntimeState) -> str:
     if not state.get("router_decision"):
-        return "synthesizer"
+        return finish_target(state)
     if state.get("execution_strategy") == EXECUTION_STRATEGY_SEQUENTIAL:
         return "sequential_worker"
     return "parallel_dispatch"
@@ -199,9 +266,24 @@ def parallel_dispatch(state: RuntimeState) -> dict:
     return {}
 
 
+def route_after_worker(state: RuntimeState) -> str:
+    if state["execution_mode"] in TEMPLATES:
+        return "parallel_dispatch" if next_stage(state) else "template_finalizer"
+    return finish_target(state)
+
+
 def route_workers(state: RuntimeState) -> list[Send]:
     routed = set(state.get("router_decision", []))
     tasks = {task["agent_version_id"]: task for task in _ordered_plan(state)}
+    prior = []
+    instruction = ""
+    if state["execution_mode"] in TEMPLATES:
+        role, pending = next_stage(state)
+        routed.intersection_update(pending)
+        prior = results_in_plan_order(state.get("worker_results", []), state["plan"])
+        instruction = ROLES[role]
+        if prior and not usable_results(prior):
+            instruction = "앞 단계에 유효한 결과가 없습니다. 이 한계를 밝히고 원 질문에 독립적으로 답하세요."
     return [
         Send(
             "worker",
@@ -210,10 +292,12 @@ def route_workers(state: RuntimeState) -> list[Send]:
                 "user_id": state["user_id"],
                 "execution_mode": state.get("execution_mode", "all_selected_multi_agent"),
                 "execution_strategy": state.get("execution_strategy", EXECUTION_STRATEGY_PARALLEL),
-            "runtime_settings": state.get("runtime_settings", {}),
-            "agent_contracts": state.get("agent_contracts", {}),
-            "input_message": state["input_message"],
+                "runtime_settings": state.get("runtime_settings", {}),
+                "agent_contracts": state.get("agent_contracts", {}),
+                "input_message": state["input_message"],
                 "conversation_history": state.get("conversation_history", []),
+                "prior_results": prior,
+                "stage_instruction": instruction,
                 "agent": agent,
                 "central_task": tasks[agent["version_id"]],
             },
@@ -225,7 +309,7 @@ def route_workers(state: RuntimeState) -> list[Send]:
 
 def route_after_sequential_worker(state: RuntimeState) -> str:
     if _next_sequential_task(state) is None:
-        return "synthesizer"
+        return finish_target(state)
     return "sequential_worker"
 
 

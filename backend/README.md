@@ -175,6 +175,61 @@ Request model: `UnifiedRunStreamRequest`
 
 `POST /api/chat-sessions/{session_id}/runs/stream`
 
+The two public chat stream endpoints run current Hub releases. A draft ID
+returns `draft_in_chat`. Use `POST /api/studio/runs/stream` to test a saved
+draft you own or compare it with a released version. Studio accepts the
+same payload without a session ID. In `compare_mode` every version receives
+the same input. Studio does not read chat history or personal memory,
+create chat sessions, or contribute to Hub usage counts. Runs, traces and
+audit records persist. Configured tools can still have real side effects.
+
+For manual delegation, send 2–5 distinct `selected_agent_version_ids` and
+`agent_assignments`, an ordered array with one `{version_id, task}` per selected version.
+Tasks are user input (up to 400 characters). Blank tasks use the original question.
+Manual delegation skips the planner. Use `sequential` to pass supported prior answers
+in array order, or `parallel`, `compare_mode`, `debate`, or `synthesize` for independent
+first-round work. The three decision modes below also support manual tasks.
+Omit the array for automatic planning. The UI clears manual
+delegation when team membership changes.
+
+Decision modes run all selected agents independently on the original question,
+without an LLM planner. Manual tasks provide additional perspectives.
+
+- `majority_vote` counts one exact final line per version (e.g. `최종 선택: B`).
+  More than half of all selected versions must agree. Missing, failed and
+  unsupported answers do not lower the threshold. No extra model calls.
+- `judge` uses the first usable candidate's model to rank answers without
+  agent labels in forward and reverse order. Only a consistent winner is shown.
+- `refine` uses the first agent as author, the first valid peer as reviewer
+  and all usable peer findings as references. The author revises at most once.
+  A revision is not independently rechecked.
+
+The last two modes use up to two extra model calls within the run budget.
+Invalid evaluations fall back to individual answers. A budget overrun stops
+the run. With one selected agent, all modes use the regular single-agent path.
+
+Ordinary multi-agent chat sends `auto_graph` without `agent_assignments`.
+The internal manager uses one budgeted planning call with the request, recent
+context, participant descriptions and tool names. It can reorder the selected
+team and choose one of the three staged graphs below, `compare_mode`, or one
+of the three decision modes above. Missing, duplicate or unknown participants
+and unsupported graphs trigger rule-based routing in the original order.
+The effective mode and team_management decision are recorded in the trace.
+Explicit manual assignments in chat retain sequential execution. Existing
+API clients that omit execution_mode keep their previous behavior.
+
+For staged graphs, each agent runs once and can choose
+only its own active tools. A stage waits for all siblings before passing
+supported answers (up to 2,000 characters each) to the next stage.
+
+- `research_write` runs all but the last agent in parallel, then the last writes.
+- `draft_review` sends the first draft to the remaining reviewers in parallel
+  and returns the draft and individual reviews.
+- `review_write` sends the first draft to parallel reviewers and then the last
+  editor. With two agents the editor handles review and revision together.
+
+The older `auto` planner can select a subset of participants.
+
 Older session-scoped stream endpoint. It is converted internally into the unified request shape.
 
 ### Run Trace
@@ -272,8 +327,113 @@ Relevant settings live in `app/core/config.py` and can be overridden through run
 | `max_tool_output_chars` | `4000` | Tool output preview/limit. |
 | `agent_loop_mode` | `all` | `legacy`, `canary`, or `all`. Use `all` for schema-based LangChain tool calling. |
 | `agent_loop_canary_agent_version_ids` | empty | Comma-separated canary version ids. |
-| `agent_loop_recursion_limit` | `5` | LangChain agent loop recursion limit. |
+| `agent_loop_recursion_limit` | `12` | Allows five sequential searches and a final answer. Stored administrator overrides take precedence. |
 | `agent_loop_max_tool_calls` | `5` | Max tool calls per LangChain worker. |
+
+## Model profile management
+
+Use `/admin/models` as an admin. New profiles are saved separately from default selection. Copies start inactive and omit direct API keys. Check environment variable names before using a copy. Chat tests may incur provider charges. Fake responses run locally. Embedding tests validate configuration only because the current RAG service computes vectors locally.
+
+Before disabling or deleting a default profile, select another default of the same type. A pinned release must be reassigned or unpinned before its profile can be deleted, disabled or moved to another provider or model ID. Editing other runtime settings can affect the next run.
+
+For `POST /api/admin/model-profiles/test`, omitting `api_key_value` with the same provider and URL and no environment variable reuses a saved direct key. Sending an empty value explicitly avoids that fallback. To change the provider or URL, supply fresh credentials or explicitly switch to environment authentication.
+
+## User, operator and admin
+
+The role is stored in the existing user role string. Only admins can assign `operator` in account management or signup review. Development seed data includes `operator@example.com`. Mock login is for development only and does not verify identity. Use authenticated access before deploying.
+
+`require_operator` allows active operators and admins to review deployments, manage requests and incidents, publish notices and view usage. Operators receive aggregate monitoring data, assigned staff names and submitted versions plus the current release for comparison. Admins retain account, official agent, model, tool, runtime, audit and raw run access. A reviewer cannot approve or reject their own submission.
+
+## Operational incidents
+
+Apply `0010_operational_incidents` after `0009_board_sorting` with `alembic upgrade head` on a compatible database. Verify the current revision first.
+
+- `POST /api/incidents` accepts a current Hub release or a participating agent from the reporter's own chat run. Only the reporter, agent owner, operators and admins can read the record. Attaching the question, full answer and step summary requires explicit consent.
+- `PATCH /api/incidents/{id}` requires the latest revision. Operators and admins can assign work, change P1–P4 with a reason and add team notes. Admin-only notes remain private to admins. Resolution requires a cause, action, verification and either a newer approval for the same agent's current release or an explicit no-release decision. The reporter can confirm or reopen.
+- `/api/service-notices` is a separate channel. Operators and admins publish notices manually for signed-in users. Do not include private report contents.
+
+## Studio development requests
+
+Run `alembic upgrade head` on a database following this repository's migration chain before enabling the UI. Revision `0007_development_requests` adds the ticket table and its indexes. Revision `0008_request_board` adds opt-in public summaries, progress, private Hub inquiries, reactions and comments. Existing submissions stay private. Revision `0009_board_sorting` adds category, priority and a per-account public view flag. Existing inquiries become `question`, other existing tickets become `other` and priority defaults to `normal`. Historical views are unavailable. Verify the target database and current Alembic revision first. Do not stamp an unrelated legacy database.
+
+- `GET /api/request-board` returns the public projection only. `POST /api/request-board/questions/{agent_id}` validates the current Hub version and routes private inquiries to the owner. Use `/received` for the creator inbox and `/notifications` for unread changes under the same prefix.
+- `POST /api/development-requests` accepts a title, body and an owned draft version ID. GET returns the signed-in user's submissions.
+- `GET /api/admin/development-requests` lists tickets. The `/count` endpoint counts unassigned open tickets. PATCH on `/{ticket_id}` requires the latest revision and an action. A stale edit returns 409.
+- Docker development defaults to host port 8000 for the API. If occupied, map a free host port to backend-api container port 8000 and set frontend `VITE_API_BASE_URL` to that API origin before starting Vite. Verify `/openapi.json` lists the development request routes.
+
+## Studio document revisions
+
+Apply `alembic upgrade head` before running this version. Migration
+`0005_document_revisions` adds the append-only `document_revisions` table.
+Migration `0006_document_metadata` adds `document_meta` to assets and revisions.
+Studio accepts a version tag (50 characters) and up to 20 comma-separated keywords
+(40 characters each). JSON uses `labels: {version_tag, keywords}`. Multipart uploads
+use `version_tag` and repeated `keywords` fields. The server records registration
+and modification times. Pre-migration rows retain empty metadata until edited.
+Edits and publish manifests can send `expected_revision` with the last seen
+`modified_at` (empty string for legacy documents) to detect stale metadata.
+Keywords support Studio filtering and `find_related`. They are not source evidence.
+
+Back up the database and file storage together. Retain referenced files when
+cleaning up storage, including files removed from a draft. The migration does
+not reconstruct earlier edits. An existing document gets a baseline on its
+first edit, or a restorable record when removed.
+
+Document numbers count recorded changes per agent and normalized filename,
+including usage changes, deletion and restoration. Agent versions still track
+settings saves and review snapshots. A document change updates only the draft.
+The current system instruction is protected from direct replacement or removal.
+
+- `GET /api/prompt-assets/agents/{agent_id}/history` returns metadata for owners and admins.
+  The optional `note` (what changed) and `reason` (why) are each limited to 500 characters on revision saves.
+  `parent_id` identifies the actual pre-edit snapshot and `restored_from` identifies a restoration source.
+  Both refer to document revision IDs within the agent. Missing links on legacy records are not inferred.
+  The change record lives in the revision only and is excluded from document search metadata.
+- `GET /api/prompt-assets/agents/{agent_id}/content` takes an asset ID or revision ID and checks the original file checksum.
+- `POST /api/prompt-assets/agents/{agent_id}/revisions` accepts a draft version ID and either new text or a revision ID. Replacing an existing asset also requires its ID, checksum and current usage. Restoring a former instruction uses prompt context and does not change the system prompt.
+- The Studio publish request includes filenames, checksums and usage modes. A mismatch returns HTTP 409. Older clients can omit the manifest. Approval still applies to a frozen copy.
+- `tested_documents` records the document set available at test time. A matching set does not establish answer quality or coverage.
+
+## Document research
+
+Set `search_mode` on agent creation or draft update. Each version keeps it in
+`runtime_config_json`. Existing agents default to `auto`. The LangChain worker
+selects tools for both Studio tests with connected tools and chat.
+
+| Mode | Document behavior |
+| --- | --- |
+| `auto` | The model chooses the search steps. |
+| `quick` | RAG handles ordinary questions. Explicit history questions can also use Grep. Other connected tools remain available. |
+| `exact` | The model is asked to inspect matching terms and original lines. |
+| `deep` | The model can follow references, compare documents and verify quotes. Missing or failed quote checks trigger a warning for document results. |
+
+The existing Grep tool exposes these operations in the worker, without extra tool slots.
+
+- `search` uses short keywords, round-robin ordering by document, and a zero-based `offset`. The Studio endpoint `POST /api/agents/{agent_id}/grep/search` accepts the same offset.
+- `list_documents` gives IDs scoped to the selected version's searchable Markdown/text attachments. Use `prompt_asset_id` for `list_headings`, `read_document`, or `read_lines` with inclusive one-based `start_line` and `end_line`.
+- `find_related` checks file references and shared keywords. `compare_documents` uses `other_asset_id` and compares corresponding lines.
+- `verify_evidence` checks the literal `quote` against the requested range. A match only confirms the text occurs there. It does not validate the interpretation.
+- Repeat the same arguments with `offset` set to `next_offset` until it is null. A text page contains at most 6,000 characters. Each page consumes one tool call.
+
+### Document versions in chat
+
+Grep also exposes `list_document_versions`, `read_document_version` (integer `version`),
+`compare_document_versions` (`from_version` to `version`, defaulting to the previous
+available and latest versions), `search_document_history` (`history_query`) and
+`get_document_at_date` (`as_of`, YYYY-MM-DD, end of day in Korea). Comparisons
+also accept `as_of` as the starting point. Supply a current searchable
+`prompt_asset_id` when more than one document is connected. Read subsequent
+pages using `next_offset`.
+
+Published runs use approved snapshots through the selected release. Draft
+runs for owners and administrators also include saved revisions, notes and
+reasons. Dates use recorded publication events, not document modification dates.
+Missing historical snapshots cannot be reconstructed. The history path checks
+the actor from the run and bypasses the shared tool cache.
+
+The default five calls require twelve graph steps including the final response.
+Administrator overrides still apply. Legacy selection and unsupported model providers
+do not provide the multi-turn loop. Chat references contain retrieved excerpts.
 
 ## Caching
 

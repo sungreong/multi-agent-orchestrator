@@ -52,6 +52,7 @@ class ObservabilityService:
         since_days: int,
         action: str | None = None,
         entity_type: str | None = None,
+        entity_id: str | None = None,
         actor_user_id: str | None = None,
         request_id: str | None = None,
         limit: int = 50,
@@ -61,6 +62,8 @@ class ObservabilityService:
             stmt = stmt.where(AuditLog.action.contains(action))
         if entity_type:
             stmt = stmt.where(AuditLog.entity_type == entity_type)
+        if entity_id:
+            stmt = stmt.where(AuditLog.entity_id == entity_id)
         if actor_user_id:
             stmt = stmt.where(AuditLog.actor_user_id == actor_user_id)
         if request_id:

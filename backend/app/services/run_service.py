@@ -2,23 +2,24 @@ from __future__ import annotations
 
 import hashlib
 
-from sqlalchemy import case
+from sqlalchemy import case, func, or_, select
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import or_, select
-from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased, joinedload, load_only, selectinload
 from starlette import status
 
 from app.core.errors import ApiError
 from app.models.agent import Agent, AgentVersion
+from app.models.agent_preferences import AnswerFeedback
 from app.models.chat import ChatMessage, ChatSession
 from app.models.run import AgentRun, AgentRunAgent, AgentRunStep
 from app.models.tool import AgentVersionTool
 from app.models.user import User, utcnow
-from app.services.model_profile_service import ModelProfileService
+from app.services import release_models
 from app.services.audit_service import write_audit
+from app.services.model_profile_service import ModelProfileService
+from app.services.release_metadata import release_identity
 from app.services.system_settings_service import SystemSettingsService
-
 
 OWNER_RUNNABLE_AGENT_STATUSES = {"draft", "published"}
 OWNER_RUNNABLE_VERSION_STATUSES = {"draft", "published"}
@@ -29,7 +30,11 @@ class RunService:
         self.session = session
 
     @staticmethod
-    def effective_execution_mode(selected_version_ids: list[str]) -> str:
+    def effective_execution_mode(
+        selected_version_ids: list[str], requested: str = "all_selected_multi_agent"
+    ) -> str:
+        if requested not in {"single_agent", "all_selected_multi_agent"} and len(selected_version_ids) > 1:
+            return requested
         return "single_agent" if len(selected_version_ids) == 1 else "all_selected_multi_agent"
 
     async def create_session(self, user: User, title: str, request_id: str) -> ChatSession:
@@ -106,6 +111,7 @@ class RunService:
             ).all()
         )
         if run_ids:
+            await self.session.execute(sa_delete(AnswerFeedback).where(AnswerFeedback.run_id.in_(run_ids)))
             await self.session.execute(
                 sa_delete(AgentRunStep).where(AgentRunStep.run_id.in_(run_ids))
             )
@@ -133,105 +139,95 @@ class RunService:
         if not session_ids:
             return {}
         stmt = select(ChatSession).where(ChatSession.id.in_(session_ids))
-        sessions = {item.id: item for item in (await self.session.scalars(stmt)).all()}
-        result: dict[str, list[dict]] = {}
-        changed = False
-        for session_id in session_ids:
-            chat_session = sessions.get(session_id)
-            if chat_session is None:
-                result[session_id] = []
-                continue
-            selection = await self._reconcile_chat_session_agents(
-                chat_session,
-                user=user,
-                persist=user is not None,
-            )
-            changed = changed or selection["changed"]
-            result[session_id] = selection["selected_agents"]
-        if changed:
-            await self.session.commit()
-        return result
+        if user is not None:
+            stmt = stmt.where(ChatSession.owner_user_id == user.id)
+        sessions = list((await self.session.scalars(stmt)).all())
+        cards = await self.list_session_agent_cards(sessions, user)
+        return {session_id: cards.get(session_id, []) for session_id in session_ids}
+
+    async def list_session_agent_cards(
+        self, sessions: list[ChatSession], user: User | None,
+    ) -> dict[str, list[dict]]:
+        # A sidebar refresh must not consume version-change notices before the chat opens.
+        selections = await self._session_selections(sessions, user)
+        return {key: value["selected_agents"] for key, value in selections.items()}
 
     async def get_reconciled_chat_session_agents(self, user: User, session_id: str) -> dict:
         chat_session = await self.session.get(ChatSession, session_id)
         if chat_session is None or chat_session.owner_user_id != user.id:
             raise ApiError("not_found", "Chat session not found", status.HTTP_404_NOT_FOUND)
-        selection = await self._reconcile_chat_session_agents(chat_session, user=user, persist=True)
-        if selection["changed"]:
+        selection = (await self._session_selections([chat_session], user))[session_id]
+        refs = selection.pop("refs")
+        if self._agent_refs_changed(chat_session.selected_agent_refs, refs):
+            chat_session.selected_agent_refs = refs
             await self.session.commit()
-        return {
-            "selected_agents": selection["selected_agents"],
-            "notices": selection["notices"],
+        return selection
+
+    async def _session_selections(
+        self, sessions: list[ChatSession], user: User | None,
+    ) -> dict[str, dict]:
+        by_session = {
+            item.id: self._normalize_session_agent_refs(item.selected_agent_refs)
+            for item in sessions
+            if user is None or item.owner_user_id == user.id
         }
+        missing = [key for key, refs in by_session.items() if not refs]
+        if missing:
+            by_session.update(await self._latest_run_refs(missing))
+        all_refs = [ref for refs in by_session.values() for ref in refs]
+        versions = await self._load_versions_by_id([ref["version_id"] for ref in all_refs])
+        agents = {version.agent_id: version.agent for version in versions.values()}
+        missing_ids = {ref["agent_id"] for ref in all_refs if ref["agent_id"] not in agents}
+        agents.update(await self._load_agents_by_id(list(missing_ids)))
+        await self._include_current_versions(versions, list(agents.values()))
 
-    async def _reconcile_chat_session_agents(
-        self,
-        chat_session: ChatSession,
-        *,
-        user: User | None,
-        persist: bool,
-    ) -> dict:
-        refs = self._normalize_session_agent_refs(chat_session.selected_agent_refs)
-        if not refs:
-            refs = await self._latest_run_agent_refs_for_session(chat_session.id)
-        next_refs, cards, notices = await self._reconcile_agent_refs(refs, user)
-        changed = self._agent_refs_changed(refs, next_refs)
-        if persist and changed:
-            chat_session.selected_agent_refs = next_refs
-        return {"selected_agents": cards, "notices": notices, "changed": persist and changed}
+        selections = {}
+        for session_id, refs in by_session.items():
+            next_refs, cards, notices = self._reconcile_agent_refs(refs, user, versions, agents)
+            selections[session_id] = {"refs": next_refs, "selected_agents": cards, "notices": notices}
+        return selections
 
-    async def _latest_run_agent_refs_for_session(self, session_id: str) -> list[dict]:
-        run = await self.session.scalar(
-            select(AgentRun)
-            .where(AgentRun.session_id == session_id)
-            .order_by(AgentRun.created_at.desc(), AgentRun.id.desc())
-        )
-        if run is None:
-            return []
-        link_stmt = (
-            select(AgentRunAgent)
-            .where(AgentRunAgent.run_id == run.id)
-            .order_by(AgentRunAgent.execution_order.asc(), AgentRunAgent.id.asc())
-        )
-        links = list((await self.session.scalars(link_stmt)).all())
-        versions = await self._load_versions_by_id([link.agent_version_id for link in links])
-        refs = []
-        for link in links:
-            version = versions.get(link.agent_version_id)
-            snapshot = link.snapshot_json or {}
-            agent = version.agent if version is not None else None
-            refs.append(
-                {
-                    "agent_id": agent.id if agent is not None else str(snapshot.get("agent_id", "")),
-                    "version_id": link.agent_version_id,
-                    "name": agent.name if agent is not None else str(snapshot.get("agent_name", "이전 에이전트")),
-                    "source": "hub" if self._is_published_hub_version(version) else snapshot.get("source", ""),
-                }
+    async def _latest_run_refs(self, session_ids: list[str]) -> dict[str, list[dict]]:
+        # Rank runs before joining links so a run without agents still supersedes older runs.
+        ranked = (
+            select(
+                AgentRun.session_id,
+                AgentRun.id,
+                func.row_number().over(
+                    partition_by=AgentRun.session_id,
+                    order_by=(AgentRun.created_at.desc(), AgentRun.id.desc()),
+                ).label("position"),
             )
-        return refs
+            .where(AgentRun.session_id.in_(session_ids))
+            .subquery()
+        )
+        stmt = (
+            select(ranked.c.session_id, AgentRunAgent.agent_version_id, AgentRunAgent.snapshot_json)
+            .join(AgentRunAgent, AgentRunAgent.run_id == ranked.c.id)
+            .where(ranked.c.position == 1)
+            .order_by(AgentRunAgent.execution_order, AgentRunAgent.id)
+        )
+        result: dict[str, list[dict]] = {}
+        for session_id, version_id, snapshot in await self.session.execute(stmt):
+            snapshot = snapshot or {}
+            result.setdefault(session_id, []).append({
+                "agent_id": str(snapshot.get("agent_id") or ""),
+                "version_id": version_id,
+                "name": str(snapshot.get("agent_name") or "이전 에이전트"),
+                "source": snapshot.get("source", ""),
+            })
+        return result
 
     async def list_latest_agent_cards_for_session(self, user: User, session_id: str) -> list[dict]:
         return (await self.get_reconciled_chat_session_agents(user, session_id))["selected_agents"]
 
-    async def _reconcile_agent_refs(
+    def _reconcile_agent_refs(
         self,
         refs: list[dict],
         user: User | None,
+        versions: dict[str, AgentVersion],
+        agents: dict[str, Agent],
     ) -> tuple[list[dict], list[dict], list[dict]]:
-        refs = self._normalize_session_agent_refs(refs)
-        if not refs:
-            return [], [], []
-        versions = await self._load_versions_by_id([ref["version_id"] for ref in refs])
-        agent_ids = {ref["agent_id"] for ref in refs if ref.get("agent_id")}
-        agent_ids.update(version.agent_id for version in versions.values())
-        agents = await self._load_agents_by_id(list(agent_ids))
-        current_version_ids = [
-            agent.current_published_version_id
-            for agent in agents.values()
-            if self._is_published_hub_agent(agent) and agent.current_published_version_id
-        ]
-        current_versions = await self._load_versions_by_id([item for item in current_version_ids if item])
-
         next_refs: list[dict] = []
         cards: list[dict] = []
         notices: list[dict] = []
@@ -244,8 +240,8 @@ class RunService:
             agent = agents.get(agent_id) or (version.agent if version is not None else None)
 
             if self._is_published_hub_agent(agent):
-                current_version = current_versions.get(agent.current_published_version_id or "")
-                if self._is_published_hub_version(current_version):
+                current_version = versions.get(agent.current_published_version_id or "")
+                if self._is_published_hub_version(current_version) and current_version.agent_id == agent.id:
                     if agent.id in seen_hub_agent_ids:
                         continue
                     seen_hub_agent_ids.add(agent.id)
@@ -274,7 +270,13 @@ class RunService:
         stmt = (
             select(AgentVersion)
             .where(AgentVersion.id.in_(ids))
-            .options(selectinload(AgentVersion.agent))
+            .options(
+                joinedload(AgentVersion.agent),
+                load_only(
+                    AgentVersion.id, AgentVersion.agent_id, AgentVersion.lifecycle_status,
+                    AgentVersion.model_name, AgentVersion.version_number, AgentVersion.runtime_config_json,
+                ),
+            )
         )
         return {version.id: version for version in (await self.session.scalars(stmt)).all()}
 
@@ -285,12 +287,17 @@ class RunService:
         stmt = select(Agent).where(Agent.id.in_(ids))
         return {agent.id: agent for agent in (await self.session.scalars(stmt)).all()}
 
-    async def _current_published_hub_version(self, agent: Agent | None) -> AgentVersion | None:
-        if not self._is_published_hub_agent(agent) or not agent.current_published_version_id:
-            return None
-        versions = await self._load_versions_by_id([agent.current_published_version_id])
-        version = versions.get(agent.current_published_version_id)
-        return version if self._is_published_hub_version(version) else None
+    async def _include_current_versions(
+        self, versions: dict[str, AgentVersion], agents: list[Agent],
+    ) -> None:
+        missing = [
+            agent.current_published_version_id
+            for agent in agents
+            if self._is_published_hub_agent(agent)
+            and agent.current_published_version_id
+            and agent.current_published_version_id not in versions
+        ]
+        versions.update(await self._load_versions_by_id(missing))
 
     @staticmethod
     def _normalize_session_agent_refs(value: object) -> list[dict]:
@@ -323,6 +330,7 @@ class RunService:
         selected_agent_ids: list[str],
         selected_version_ids: list[str],
         user: User | None = None,
+        *, purpose: str = "legacy",
     ) -> list[str]:
         settings = await SystemSettingsService(self.session).get_runtime_settings()
         requested = [*selected_agent_ids, *selected_version_ids]
@@ -349,19 +357,29 @@ class RunService:
                 resolved.append(agent.current_published_version_id)
 
         if selected_version_ids:
-            stmt = (
-                select(AgentVersion)
-                .where(AgentVersion.id.in_(selected_version_ids))
-                .options(selectinload(AgentVersion.agent))
-            )
-            versions = {version.id: version for version in (await self.session.scalars(stmt)).all()}
+            versions = await self._load_versions_by_id(selected_version_ids)
+            await self._include_current_versions(versions, [v.agent for v in versions.values()])
             for version_id in selected_version_ids:
                 version = versions.get(version_id)
+                if purpose == "studio_test":
+                    if not self._can_run_chat_version(version, user):
+                        raise ApiError("unpublished_agent", "테스트할 수 없는 버전입니다.", 403)
+                    resolved.append(version.id)
+                    continue
+                if purpose == "chat" and version and version.lifecycle_status == "draft":
+                    raise ApiError("draft_in_chat", "초안은 Studio 팀 테스트에서 실행하세요.", 409)
                 if version is not None and self._is_published_hub_agent(version.agent):
-                    current_version = await self._current_published_hub_version(version.agent)
-                    if current_version is not None:
+                    current_version = versions.get(version.agent.current_published_version_id or "")
+                    if (
+                        self._is_published_hub_version(current_version)
+                        and current_version.agent_id == version.agent_id
+                    ):
+                        if purpose == "chat" and current_version.id != version_id:
+                            raise ApiError("release_changed", "새 버전이 배포되었습니다. 변경 내역을 확인하고 다시 보내세요.", 409)
                         resolved.append(current_version.id)
                         continue
+                if purpose == "chat":
+                    raise ApiError("unpublished_agent", "현재 배포된 에이전트를 선택하세요.", 409)
                 if not self._can_run_chat_version(version, user):
                     raise ApiError(
                         "unpublished_agent",
@@ -381,6 +399,7 @@ class RunService:
         selected_version_ids: list[str],
         execution_mode: str,
         request_id: str,
+        *, purpose: str = "legacy",
     ) -> AgentRun:
         settings = await SystemSettingsService(self.session).get_runtime_settings()
         if len(selected_version_ids) > settings.max_selected_agents:
@@ -406,8 +425,13 @@ class RunService:
                 "unpublished_agent",
                 "Only published Hub or your draft agent versions can run from chat",
             )
+        if purpose == "chat" and any(
+            not self._is_published_hub_version(v) or v.agent.current_published_version_id != v.id
+            for v in versions
+        ):
+            raise ApiError("release_changed", "배포 버전이 변경되었습니다. 다시 선택하세요.", 409)
         versions_by_id = {version.id: version for version in versions}
-        active_model_profile = await ModelProfileService(self.session).get_active_profile()
+        models = await release_models.resolve(self.session, selected_version_ids)
         run = AgentRun(
             session_id=session_id,
             user_id=user.id,
@@ -416,9 +440,15 @@ class RunService:
         )
         self.session.add(run)
         await self.session.flush()
+        snapshots = []
         for index, version_id in enumerate(selected_version_ids):
             version = versions_by_id[version_id]
-            snapshot = self._runtime_snapshot(version, active_model_profile)
+            profile, pinned = models[version_id]
+            snapshot = self._runtime_snapshot(version, profile)
+            if pinned:
+                snapshot["runtime_model"]["model_override_reason"] = "release_profile"
+            snapshots.append(snapshot)
+            snapshot["purpose"] = purpose
             self.session.add(
                 AgentRunAgent(
                     run_id=run.id,
@@ -445,11 +475,9 @@ class RunService:
             request_id=request_id,
             metadata={
                 "execution_mode": execution_mode,
+                "purpose": purpose,
                 "selected_agent_version_ids": selected_version_ids,
-                "snapshots": [
-                    self._runtime_snapshot(versions_by_id[version_id], active_model_profile)
-                    for version_id in selected_version_ids
-                ],
+                "snapshots": snapshots,
             },
         )
         await self.session.commit()
@@ -468,6 +496,23 @@ class RunService:
             return chat_session
         return await self.create_session(user, "MVP chat", request_id)
 
+    @staticmethod
+    def message_query(session_id: str, *, newest_first: bool = False):
+        # Break timestamp ties by turn before ordering roles within that turn.
+        keys = (
+            ChatMessage.created_at,
+            func.coalesce(AgentRun.created_at, ChatMessage.created_at),
+            func.coalesce(ChatMessage.run_id, ""),
+            case((ChatMessage.role == "user", 0), (ChatMessage.role == "assistant", 1), else_=2),
+            ChatMessage.id,
+        )
+        return (
+            select(ChatMessage)
+            .outerjoin(AgentRun, AgentRun.id == ChatMessage.run_id)
+            .where(ChatMessage.session_id == session_id)
+            .order_by(*(key.desc() if newest_first else key.asc() for key in keys))
+        )
+
     async def list_recent_history(
         self,
         session_id: str,
@@ -477,11 +522,14 @@ class RunService:
     ) -> list[dict[str, str]]:
         if turns <= 0:
             return []
-        role_order = case((ChatMessage.role == "user", 0), (ChatMessage.role == "assistant", 1), else_=2)
+        # Ignore orphaned questions, including pre-migration runs left in created/running.
+        answer = aliased(ChatMessage)
+        answered = select(answer.id).where(
+            answer.session_id == session_id, answer.run_id == ChatMessage.run_id, answer.role == "assistant",
+        ).exists()
         stmt = (
-            select(ChatMessage)
-            .where(ChatMessage.session_id == session_id)
-            .order_by(ChatMessage.created_at.desc(), role_order.desc(), ChatMessage.id.desc())
+            self.message_query(session_id, newest_first=True)
+            .where(or_(ChatMessage.run_id.is_(None), (AgentRun.status.not_in(("failed", "cancelled", "blocked")) & answered)))
             .limit(turns * 2)
         )
         if exclude_run_id:
@@ -507,9 +555,11 @@ class RunService:
 
     @staticmethod
     def _runtime_snapshot(version: AgentVersion, active_model_profile=None) -> dict:
+        runtime_model = ModelProfileService.effective_config(version, active_model_profile)
+        runtime_model.pop("effective_api_key_value", None)
         return {
             "agent_id": version.agent_id,
-            "agent_name": version.agent.name,
+            "agent_name": release_identity(version)["name"],
             "agent_visibility": version.agent.visibility,
             "agent_status": version.agent.status,
             "agent_version_id": version.id,
@@ -522,7 +572,7 @@ class RunService:
             "model_name": version.model_name,
             "temperature": version.temperature,
             "max_output_tokens": version.max_output_tokens,
-            "runtime_model": ModelProfileService.effective_config(version, active_model_profile),
+            "runtime_model": runtime_model,
             "tools": [
                 {
                     "tool_id": link.tool.id,
@@ -547,7 +597,7 @@ class RunService:
         return {
             "agent_id": version.agent_id,
             "version_id": version.id,
-            "name": version.agent.name if version.agent is not None else "",
+            "name": release_identity(version)["name"] if version.agent is not None else "",
             "source": "hub" if RunService._is_published_hub_version(version) else "mine",
         }
 
@@ -557,9 +607,7 @@ class RunService:
         return {
             "agent_id": agent.id,
             "version_id": version.id,
-            "name": agent.name,
-            "short_description": agent.short_description,
-            "long_description": agent.long_description,
+            **release_identity(version),
             "creator_department": None,
             "version_number": version.version_number,
             "model_name": version.model_name,
@@ -577,7 +625,7 @@ class RunService:
         previous_version: AgentVersion | None,
         current_version: AgentVersion,
     ) -> dict:
-        name = current_version.agent.name if current_version.agent is not None else ref.get("name") or "에이전트"
+        name = release_identity(current_version)["name"] if current_version.agent is not None else ref.get("name") or "에이전트"
         previous_number = (
             previous_version.version_number
             if previous_version is not None

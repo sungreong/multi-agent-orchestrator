@@ -1,4 +1,4 @@
-import { ArrowRightLeft, CheckCircle2, FlaskConical, Play, Save, Wrench, XCircle } from "lucide-react";
+import { History, ArrowRightLeft, CheckCircle2, FlaskConical, Play, Save, Wrench, XCircle } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { type AgentTestResult } from "./AgentTestResultPanel";
 import { ToolMultiSelect } from "./ToolMultiSelect";
@@ -167,6 +167,20 @@ export function AgentToolsPanel({
                 <Play size={13} /> {running === "both" ? "실행 중" : "비교 실행"}
               </button>
             </div>
+            {currentTools.some(tool => tool.tool_type === "grep") && <div className="mt-3 rounded-lg bg-slate-50 p-3">
+              <strong className="flex items-center gap-2 text-sm"><History size={16}/> 문서 버전·이력</strong>
+              <p className="my-2 text-xs leading-5 text-slate-600">질문을 선택한 뒤 현재 선택으로 테스트하세요. 일반 채팅에서는 배포된 버전만 조회합니다.</p>
+              <div className="flex flex-wrap gap-2">
+                {[
+                  ["버전 목록", "이 문서의 버전 이력을 보여줘"],
+                  ["변경 비교", "이전 버전과 현재 문서의 차이를 비교해줘"],
+                  ["과거 원문", "문서 v1 원문을 보여줘"],
+                  ["변경 사유", "변경 이력에서 ‘정책’이 포함된 사유를 찾아줘"],
+                  ["날짜별 조회", "지난달 말에 배포되어 있던 문서를 보여줘"],
+                ].map(([title, question]) => <button key={title} type="button" className="button !px-2 !text-xs"
+                  disabled={!!running} title={question} onClick={() => { setInput(question); setError(""); }}>{title}</button>)}
+              </div>
+            </div>}
             <textarea
               className="input mt-3 min-h-24 resize-y text-sm leading-6"
               value={input}

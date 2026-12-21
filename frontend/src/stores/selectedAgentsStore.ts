@@ -25,7 +25,8 @@ export const useSelectedAgentsStore = create<SelectedAgentsState>((set) => ({
     }),
   setSelected: (agents) =>
     set((state) => {
-      const nextSelected = agents.slice(0, state.maxSelectedAgents);
+      const nextSelected = agents.filter((agent, i) => agents.findIndex(item => item.version_id === agent.version_id) === i)
+        .slice(0, state.maxSelectedAgents);
       return sameAgentSelection(state.selected, nextSelected) ? state : { selected: nextSelected };
     }),
   setMaxSelectedAgents: (count) =>

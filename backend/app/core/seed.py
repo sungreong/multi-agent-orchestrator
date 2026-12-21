@@ -7,6 +7,7 @@ from app.models.agent import Agent, AgentVersion
 from app.models.model_profile import ModelProfile
 from app.models.tool import AgentVersionTool, Tool
 from app.models.user import User
+from app.services.agent_clone_service import AgentCloneService
 from app.services.builtin_tools import (
     MARKDOWN_GREP_TOOL_NAME,
     MARKDOWN_GREP_TOOL_TYPE,
@@ -15,11 +16,11 @@ from app.services.builtin_tools import (
     TOOL_EXECUTION_STRATEGY_HOST_CONTEXT,
     TOOL_EXECUTION_STRATEGY_SANDBOX,
 )
-from app.services.agent_clone_service import AgentCloneService
+from app.services.help_guide_service import seed_help_guides
 from app.services.markdown_context_search_service import MARKDOWN_CONTEXT_SEARCH_INPUT_SCHEMA
 from app.services.prompt_file_service import PromptFileService
-from app.services.help_guide_service import seed_help_guides
-
+from app.services.publish_service import PublishService
+from app.services.release_metadata import agent_identity_snapshot
 
 CALCULATOR_SCRIPT = """
 from langchain.tools import tool
@@ -394,7 +395,7 @@ DEFAULT_TOOLS = [
     },
     {
         "name": MARKDOWN_GREP_TOOL_NAME,
-        "description": "짧은 정확 키워드로 Markdown RAG 문서의 줄, 제목, 주변 문맥을 찾습니다.",
+        "description": "문서 키워드 검색, 버전 이력 조회, 과거 원문과 변경점 비교, 날짜별 배포본 확인을 지원합니다.",
         "tool_type": MARKDOWN_GREP_TOOL_TYPE,
         "execution_strategy": TOOL_EXECUTION_STRATEGY_HOST_CONTEXT,
         "group_name": "문서 검색",
@@ -549,6 +550,7 @@ NOISE_TOOL_MARKERS = ("smoke",)
 
 
 async def seed_defaults(session: AsyncSession) -> None:
+    await ensure_user(session, "operator@example.com", "Demo Operator", "operator", "Operations")
     _user = await ensure_user(session, "user@example.com", "Demo User", "user", "Product")
     admin = await ensure_user(session, "admin@example.com", "Admin User", "admin", "Platform")
     await ensure_model_profile(session, admin)
@@ -668,67 +670,25 @@ async def ensure_agents(session: AsyncSession, admin: User, tools: dict[str, Too
     files = PromptFileService()
     existing_agents = list((await session.scalars(select(Agent).order_by(Agent.created_at, Agent.id))).all())
     for item in DEFAULT_AGENTS:
-        matches = [
-            agent
-            for agent in existing_agents
-            if agent.name == item["name"] and agent.visibility == "official"
-        ]
-        agent = next((candidate for candidate in matches if candidate.status != "archived"), None)
-        if agent is None:
-            prompt_ref_id, prompt_path, prompt_preview = files.write_text(
-                "system_prompts", item["system_prompt"]
-            )
-            agent = Agent(
-                owner_user_id=admin.id,
-                name=item["name"],
-                short_description=item["short_description"],
-                long_description=item["long_description"],
-                visibility="official",
-                status="published",
-            )
-            session.add(agent)
-            await session.flush()
-            existing_agents.append(agent)
-            version = AgentVersion(
-                agent_id=agent.id,
-                version_number=1,
-                lifecycle_status="published",
-                system_prompt=prompt_preview,
-                system_prompt_ref_id=prompt_ref_id,
-                system_prompt_path=prompt_path,
-                model_provider="fake",
-                model_name="fake-deterministic",
-                temperature=0.2,
-                max_output_tokens=800,
-            )
-            session.add(version)
-            await session.flush()
-            agent.current_published_version_id = version.id
-        else:
-            agent.visibility = "official"
-            agent.status = "published"
-            agent.short_description = item["short_description"]
-            agent.long_description = item["long_description"]
-            version = await session.scalar(
-                select(AgentVersion)
-                .where(AgentVersion.agent_id == agent.id, AgentVersion.lifecycle_status == "published")
-                .order_by(AgentVersion.version_number.desc())
-            )
-            if version is None:
-                continue
-            agent.current_published_version_id = version.id
-            full_prompt = files.read_version_system_prompt(version)
-            if full_prompt != item["system_prompt"]:
-                prompt_ref_id, prompt_path, prompt_preview = files.write_text(
-                    "system_prompts", item["system_prompt"]
-                )
-                version.system_prompt = prompt_preview
-                version.system_prompt_ref_id = prompt_ref_id
-                version.system_prompt_path = prompt_path
-            for duplicate in matches:
-                if duplicate.id != agent.id and duplicate.status != "archived":
-                    duplicate.status = "archived"
-                    duplicate.current_published_version_id = None
+        if any(agent.name == item["name"] for agent in existing_agents):
+            continue
+        prompt_ref_id, prompt_path, prompt_preview = files.write_text("system_prompts", item["system_prompt"])
+        agent = Agent(
+            owner_user_id=admin.id, name=item["name"], short_description=item["short_description"],
+            long_description=item["long_description"], visibility="private", status="draft",
+        )
+        session.add(agent)
+        await session.flush()
+        existing_agents.append(agent)
+        version = AgentVersion(
+            agent_id=agent.id, version_number=1, lifecycle_status="pending_review",
+            system_prompt=prompt_preview, system_prompt_ref_id=prompt_ref_id, system_prompt_path=prompt_path,
+            model_provider="fake", model_name="fake-deterministic", temperature=0.2, max_output_tokens=800,
+            runtime_config_json={"agent_identity": agent_identity_snapshot(agent), "release_note": "기본 에이전트 최초 등록"},
+        )
+        session.add(version)
+        await session.flush()
+        await PublishService(session).queue_review(admin, agent, version, "seed-agent-review")
         await ensure_agent_tools(session, version, [tools[name] for name in item["tool_names"] if name in tools])
         await ensure_management_draft(session, agent, version, item, tools, files)
 

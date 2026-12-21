@@ -345,8 +345,8 @@ export function AdminAgentsPanel({
                       ) : (
                         <button
                           className="button h-8 px-2"
-                          title={canReactivate ? "Hub 재개" : "재개할 공개 버전이 없습니다"}
-                          aria-label="Hub 재개"
+                          title={canReactivate ? "재개 요청" : "재개할 공개 버전이 없습니다"}
+                          aria-label="재개 요청"
                           disabled={!canReactivate || isChangingHub}
                           onClick={() => onReactivate(agent.id)}
                         >
@@ -425,7 +425,7 @@ export function AdminAgentsPanel({
               <div className="min-w-0">
                 <h3 className="truncate text-lg font-semibold">{isExistingAgent ? "공식 에이전트 상세" : "공식 에이전트 등록"}</h3>
                 <p className="mt-1 text-sm text-slate-500">
-                  {isExistingAgent ? "운영 상태를 확인하고 수정은 Studio 내 초안에서 진행합니다." : "필요한 설정만 작성하고 등록합니다."}
+                  {isExistingAgent ? "운영 상태를 확인하고 수정은 Studio 내 초안에서 진행합니다." : "다른 운영자가 승인하면 Hub에 공개됩니다."}
                 </p>
               </div>
               <button className="button h-8 px-2" aria-label={isExistingAgent ? "상세 닫기" : "편집 닫기"} onClick={() => setEditorOpen(false)}>
@@ -436,9 +436,9 @@ export function AdminAgentsPanel({
             <div className="min-h-0 flex-1 overflow-auto p-4">
               <div className="grid gap-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <AgentModeToggle mode={editorMode} canUseDeveloperMode onChange={setEditorMode} />
+                  <AgentModeToggle mode={editorMode} onChange={setEditorMode} />
                   <span className="text-xs text-slate-500">
-                    사용자 모드는 등록 순서를, 개발자 모드는 런타임 값을 강조합니다.
+                    심플 작성은 단계별로 안내하고 심화 설계는 실행 설정을 바로 보여줍니다.
                   </span>
                 </div>
                 <AgentSetupGuide mode={editorMode} isAdmin />
@@ -518,7 +518,7 @@ export function AdminAgentsPanel({
                   <div>
                     <h4 className="font-semibold">{editorMode === "developer" ? "모델과 툴" : "참고 기능"}</h4>
                     <p className="text-xs text-slate-500">
-                      {editorMode === "developer" ? "관리자가 등록한 모델 프리셋과 실행 가능한 툴을 연결합니다." : "사용자에게 필요한 기능만 고르고, 모델 상세값은 개발자 모드에서 조정합니다."}
+                      {editorMode === "developer" ? "관리자가 등록한 모델 프리셋과 실행 가능한 툴을 연결합니다." : "사용자에게 필요한 기능만 고르고, 모델 상세값은 심화 설계에서 조정합니다."}
                     </p>
                   </div>
                   {editorMode === "developer" ? (
@@ -588,7 +588,7 @@ export function AdminAgentsPanel({
                   title={canSaveAgent ? "등록" : "이름, 설명, 지시문, 활성 모델을 확인하세요."}
                   onClick={onSave}
                 >
-                  <Save size={16} /> 등록
+                  <Save size={16} /> 승인 요청
                 </button>
               )}
               {selectedIsPublished ? (
@@ -597,7 +597,7 @@ export function AdminAgentsPanel({
                 </button>
               ) : (
                 <button className="button" disabled={!selectedCanReactivate || reactivatingAgentId === selectedAgentId} onClick={() => selectedAgentId && onReactivate(selectedAgentId)}>
-                  <RotateCcw size={16} /> Hub 재개
+                  <RotateCcw size={16} /> 재개 요청
                 </button>
               )}
               <button className="button" disabled={!selectedAgentId} onClick={() => onArchive(selectedAgentId)}>

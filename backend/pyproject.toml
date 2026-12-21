@@ -21,7 +21,7 @@ dependencies = [
   "pyright[nodejs]>=1.1.390",
   "python-multipart>=0.0.9",
   "requests>=2.32.0",
-  "SQLAlchemy>=2.0.32",
+  "SQLAlchemy[asyncio]>=2.0.32",
   "uvicorn[standard]>=0.30.6"
 ]
 

@@ -103,7 +103,7 @@ class Settings(BaseSettings):
     default_model_name: str = "fake-deterministic"
     agent_loop_mode: str = "all"
     agent_loop_canary_agent_version_ids: str = ""
-    agent_loop_recursion_limit: int = 5
+    agent_loop_recursion_limit: int = 12
     agent_loop_max_tool_calls: int = 5
 
     @model_validator(mode="after")

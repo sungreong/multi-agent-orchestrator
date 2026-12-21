@@ -33,7 +33,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   const response = await fetchApi(`${API_BASE_URL}${path}`, { ...init, headers });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    if (response.status === 401) {
+    if (response.status === 401 && token && token === useAuthStore.getState().token) {
       useAuthStore.getState().logout();
     }
     throw new Error(formatApiError(error, response.status));
@@ -111,7 +111,7 @@ export async function streamPost(
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    if (response.status === 401) {
+    if (response.status === 401 && token && token === useAuthStore.getState().token) {
       useAuthStore.getState().logout();
     }
     throw new Error(formatApiError(error, response.status));
@@ -122,18 +122,33 @@ export async function streamPost(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  const runStream = path === "/api/chat/runs/stream" || path === "/api/studio/runs/stream";
+  let terminal = false;
   const processChunk = (chunk: string) => {
     const parsed = parseSseChunk(chunk);
-    if (parsed) onEvent(parsed.event, parsed.data);
+    if (!parsed || terminal) return;
+    terminal = runStream &&
+      ["run.completed", "run.failed", "guardrail.blocked"].includes(parsed.event);
+    onEvent(parsed.event, parsed.data);
   };
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const chunks = buffer.split(/\r?\n\r?\n/);
-    buffer = chunks.pop() ?? "";
-    chunks.forEach(processChunk);
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const chunks = buffer.split(/\r?\n\r?\n/);
+      buffer = chunks.pop() ?? "";
+      chunks.forEach(processChunk);
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) processChunk(buffer);
+    if (runStream && !terminal && !options.signal?.aborted) {
+      throw new Error("응답이 완료되기 전에 연결이 끊어졌습니다.");
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  } finally {
+    reader.releaseLock();
   }
-  buffer += decoder.decode();
-  if (buffer.trim()) processChunk(buffer);
 }

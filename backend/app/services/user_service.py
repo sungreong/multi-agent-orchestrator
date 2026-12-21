@@ -11,7 +11,7 @@ from app.models.user import User
 from app.schemas.auth import PasswordResetRead, UserCreate, UserDeactivate, UserUpdate
 from app.services.audit_service import write_audit
 
-VALID_ROLES = {"user", "admin"}
+VALID_ROLES = {"user", "operator", "admin"}
 
 
 def normalize_email(email: str) -> str:
@@ -133,7 +133,7 @@ class UserService:
 
     def _validate_role(self, role: str) -> None:
         if role not in VALID_ROLES:
-            raise ApiError("invalid_role", "Role must be user or admin")
+            raise ApiError("invalid_role", "Role must be user, operator or admin")
 
     async def _ensure_not_last_active_admin(self, user: User) -> None:
         active_admins = await self.session.scalar(

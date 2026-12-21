@@ -165,7 +165,7 @@ export function AdminAgentCatalogPanel({
                     disabled={hubActionDisabled}
                     onClick={() => onReactivate(agent.agentId)}
                   >
-                    <RotateCcw size={14} /> {isReactivating ? "재개 중" : "Hub 재개"}
+                    <RotateCcw size={14} /> {isReactivating ? "요청 중" : "재개 요청"}
                   </button>
                 )}
               </div>

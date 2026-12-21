@@ -4,20 +4,22 @@ import json
 import re
 from typing import Any
 
+from app.agent_runtime.budget import BudgetExceeded, get_current_budget
 from app.agent_runtime.cache import exact_cache_key, get_runtime_exact_cache
 from app.agent_runtime.harness import tool_permission_decision
-from app.core.config import get_settings
-from app.core.database import AsyncSessionLocal
 from app.agent_runtime.llm.factory import get_llm_client
 from app.agent_runtime.llm.model_policy import resolve_model_config
 from app.agent_runtime.state import RuntimeAgent, RuntimeTool
 from app.agent_runtime.streaming import emit_runtime_event
+from app.core.config import get_settings
+from app.core.database import AsyncSessionLocal
 from app.services.builtin_tools import (
     contextual_tool_payload,
     default_tool_execution_strategy,
     is_contextual_tool_type,
     run_contextual_tool,
 )
+from app.services.chat_document_history import HISTORY_OPERATIONS
 from app.services.tool_payload import build_tool_payload
 from app.services.tool_runner import OpenSandboxRunnerConfig, ScriptToolRunner
 
@@ -166,6 +168,8 @@ async def select_agent_tools(
         selection["selection_engine"] = "llm_tool_selector"
         selection["raw_output"] = raw_output[:TOOL_EVENT_PREVIEW_CHARS]
         return selection
+    except BudgetExceeded:
+        raise
     except Exception as exc:  # noqa: BLE001 - fallback keeps legacy workers usable.
         fallback_reason = str(exc) or exc.__class__.__name__
     selection = _filter_unavailable_contextual_tools(
@@ -229,6 +233,7 @@ async def _call_tool_selector(
             "agent_version_id": agent["version_id"],
             "agent_name": agent["name"],
             "output_chars": len(output),
+            **_budget_event_fields(),
             **model_config(agent),
         },
         state=state,
@@ -299,7 +304,7 @@ def _tool_selector_cards(tools: list[RuntimeTool]) -> list[dict[str, Any]]:
 def _parse_tool_selection(raw_output: str, tools: list[RuntimeTool]) -> dict[str, Any]:
     data = json.loads(_extract_json_object(raw_output))
     if not isinstance(data, dict):
-        raise ValueError("tool_selector_output_not_object")
+        raise TypeError("tool_selector_output_not_object")
     tools_by_id = {tool["id"]: tool for tool in tools}
     selected_tool_ids = []
     seen = set()
@@ -379,17 +384,24 @@ def _heuristic_tool_selection(
     }
 
 
+def has_search_documents(agent: RuntimeAgent) -> bool:
+    registered = agent.get("has_rag_documents")
+    # Older API payloads did not distinguish searchable documents from inline context.
+    return bool(agent.get("prompt_assets")) if registered is None else registered
+
+
 def _filter_unavailable_contextual_tools(
     agent: RuntimeAgent,
     tools: list[RuntimeTool],
     selection: dict[str, Any],
 ) -> dict[str, Any]:
-    if agent.get("prompt_assets"):
+    searchable = has_search_documents(agent)
+    if searchable and agent.get("search_mode") != "quick":
         return selection
     contextual_ids = {
         tool["id"]
         for tool in tools
-        if is_contextual_tool_type(tool.get("tool_type", ""))
+        if is_contextual_tool_type(tool.get("tool_type", "")) and (not searchable or tool.get("tool_type") == "grep")
     }
     if not contextual_ids:
         return selection
@@ -408,7 +420,7 @@ def _filter_unavailable_contextual_tools(
             rejected_by_id[tool["id"]] = {
                 "tool_id": tool["id"],
                 "tool_name": tool["name"],
-                "reason": "no_prompt_assets_for_contextual_search",
+                "reason": "quick_mode" if searchable else "no_prompt_assets_for_contextual_search",
             }
     return {
         **selection,
@@ -494,6 +506,8 @@ async def execute_agent_tool(
         {
             "tool_id": tool["id"],
             "tool_name": tool["name"],
+            "tool_type": tool.get("tool_type", ""),
+            "operation": payload.get("operation", "search"),
             "execution_strategy": _tool_execution_strategy(tool),
             **_tool_event_fields("input", event_input),
             "agent_id": agent["agent_id"],
@@ -530,11 +544,22 @@ async def execute_agent_tool(
         "risk_class": permission["risk_class"],
         "permission_decision": permission,
     }
+    document = result.get("result") if is_contextual_tool_type(tool.get("tool_type", "")) else None
+    counts = {}
+    if isinstance(document, dict):
+        for key in ("matches", "documents", "headings"):
+            if isinstance(document.get(key), list):
+                counts["match_count"] = len(document[key])
+        if "verified" in document:
+            counts["verified"] = document["verified"]
     emit_runtime_event(
         "tool.completed",
         {
+            **counts,
             "tool_id": tool["id"],
             "tool_name": tool["name"],
+            "tool_type": tool.get("tool_type", ""),
+            "operation": payload.get("operation", "search"),
             "ok": result.get("ok", False),
             "error": result.get("error", ""),
             "elapsed_ms": result.get("elapsed_ms", 0),
@@ -637,21 +662,24 @@ async def _execute_tool_with_cache(
                 "tool_type": tool.get("tool_type", ""),
                 "execution_strategy": _tool_execution_strategy(tool),
                 "payload": payload,
+                "document_revision": agent.get("document_revision", ""),
                 "input_schema_json": tool.get("input_schema_json", {}),
             },
         )
-        cached = get_runtime_exact_cache().get(cache_key)
+        history = payload.get("operation") in HISTORY_OPERATIONS
+        cached = None if history else get_runtime_exact_cache().get(cache_key)
         if isinstance(cached, dict):
             return {**cached, "elapsed_ms": 0, "cache_hit": True}
-        async with AsyncSessionLocal() as session:
+        async with state.get("document_session_factory", AsyncSessionLocal)() as session:
             result = await run_contextual_tool(
                 session,
                 agent_version_id=agent["version_id"],
+                user_id=state.get("user_id"),
                 tool=tool,
                 input_message=input_message,
                 payload=payload,
             )
-        if result.get("ok"):
+        if result.get("ok") and not history:
             get_runtime_exact_cache().set(cache_key, dict(result))
         return result
     result = await ScriptToolRunner().run(
@@ -871,9 +899,15 @@ async def generate_agent_output(
             "agent_version_id": agent["version_id"],
             "agent_name": agent["name"],
             "output_chars": len(output),
+            **_budget_event_fields(),
             **model_config(agent),
         },
         state=state,
         node=node,
     )
     return output
+
+
+def _budget_event_fields() -> dict[str, Any]:
+    budget = get_current_budget()
+    return {"run_budget": budget.summary()} if budget is not None else {}

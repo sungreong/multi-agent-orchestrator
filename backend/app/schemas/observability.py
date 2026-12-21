@@ -4,7 +4,7 @@ from datetime import datetime
 
 from pydantic import BaseModel
 
-from app.schemas.common import OrmModel
+from app.schemas.common import OrmModel, PublicMetadata
 
 
 class AuditLogRead(OrmModel):
@@ -14,7 +14,7 @@ class AuditLogRead(OrmModel):
     entity_type: str
     entity_id: str
     request_id: str
-    metadata_json: dict
+    metadata_json: PublicMetadata
     created_at: datetime
 
 
@@ -61,7 +61,7 @@ class AdminRunAgentRead(BaseModel):
     agent_name: str
     execution_order: int
     status: str
-    snapshot_json: dict
+    snapshot_json: PublicMetadata
 
 
 class AdminRunRead(BaseModel):

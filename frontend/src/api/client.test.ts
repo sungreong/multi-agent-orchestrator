@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { apiFetch, defaultApiBaseUrl } from "./client";
+import { useSelectedAgentsStore } from "../stores/selectedAgentsStore";
+import { useToastStore } from "../stores/toastStore";
+import { apiFetch, defaultApiBaseUrl, streamPost } from "./client";
 import { parseSseChunk } from "./sse";
 import { useAuthStore } from "../stores/authStore";
 
@@ -60,6 +62,8 @@ describe("apiFetch", () => {
       created_at: "2026-06-09T00:00:00Z",
       updated_at: "2026-06-09T00:00:00Z",
     });
+    useToastStore.getState().show({ kind: "info", title: "Private notice" });
+    useSelectedAgentsStore.getState().setMaxSelectedAgents(2);
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(
         JSON.stringify({
@@ -76,5 +80,42 @@ describe("apiFetch", () => {
 
     expect(useAuthStore.getState().token).toBeNull();
     expect(useAuthStore.getState().user).toBeNull();
+    expect(useToastStore.getState().toasts).toEqual([]);
+    expect(useSelectedAgentsStore.getState().maxSelectedAgents).toBe(5);
+  });
+
+  it("ignores an expired response from a previous login", async () => {
+    useAuthStore.setState({ token: "older" });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 401 }));
+    const pending = apiFetch("/api/hub/agents");
+    useAuthStore.setState({ token: "newer" });
+    await expect(pending).rejects.toThrow();
+    expect(useAuthStore.getState().token).toBe("newer");
+  });
+
+  it("closes an unfinished event stream when parsing fails", async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("data: {broken}\n\n"));
+      },
+      cancel,
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body));
+    await expect(streamPost("/stream", {}, vi.fn())).rejects.toThrow("해석");
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
+  });
+
+  it.each(["", "event: run.started\ndata: {}\n\n"])("rejects incomplete chat streams %s", async (body) => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body));
+    await expect(streamPost("/api/chat/runs/stream", {}, vi.fn())).rejects.toThrow("연결");
+  });
+
+  it.each(["run.completed", "run.failed", "guardrail.blocked"])("accepts %s at EOF", async (event) => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(`event: ${event}\ndata: {}`));
+    const listener = vi.fn();
+    await streamPost("/api/chat/runs/stream", {}, listener);
+    expect(listener).toHaveBeenCalledWith(event, {});
   });
 });

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 
+from app.agent_runtime.budget import wrap_llm_client
 from app.agent_runtime.llm.anthropic import AnthropicLLMClient
 from app.agent_runtime.llm.fake import FakeLLMClient
 from app.agent_runtime.llm.gemini import GeminiLLMClient
@@ -13,6 +14,11 @@ from app.core.config import get_settings
 
 
 def get_llm_client(agent: RuntimeAgent) -> LLMClient:
+    """Return the provider client, wrapped by the active run budget (if any)."""
+    return wrap_llm_client(_build_llm_client(agent))
+
+
+def _build_llm_client(agent: RuntimeAgent) -> LLMClient:
     settings = get_settings()
     config = resolve_model_config(agent)
     provider = config["model_provider"]

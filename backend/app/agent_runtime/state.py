@@ -12,6 +12,9 @@ class RuntimeAgent(TypedDict):
     long_description: str
     system_prompt: str
     prompt_assets: list[str]
+    search_mode: str
+    document_revision: str
+    has_rag_documents: bool | None
     model_provider: str
     model_name: str
     temperature: float
@@ -86,6 +89,7 @@ class RuntimeState(TypedDict, total=False):
     agent_contracts: dict[str, dict]
     plan: list[CentralTask]
     router_decision: list[str]
+    template_reason: str
     execution_strategy: str
     planner_raw_output: str
     planner_fallback_reason: str
@@ -95,6 +99,8 @@ class RuntimeState(TypedDict, total=False):
     task_events: Annotated[list[dict], operator.add]
     permission_decisions: Annotated[list[dict], operator.add]
     synthesis_verification: dict
+    # debate 모드 전용. worker_results 스키마를 건드리지 않고 비평 라운드 결과만 따로 보관한다.
+    debate_critiques: list[dict]
     final_answer: str
     guardrail_reports: Annotated[list[dict], operator.add]
     errors: Annotated[list[str], operator.add]

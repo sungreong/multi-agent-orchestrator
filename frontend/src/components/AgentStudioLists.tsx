@@ -1,3 +1,4 @@
+import { AgentIcon } from "./AgentIcon";
 import { Maximize2, Minimize2 } from "lucide-react";
 import { useState } from "react";
 import { PaginationControls } from "./PaginationControls";
@@ -15,6 +16,7 @@ export function AgentList({
   selectedAgentId,
   selectedVersionId,
   emptyText,
+  emptyAction,
   versionForAgent,
   badge,
   onSelect,
@@ -23,6 +25,7 @@ export function AgentList({
   selectedAgentId: string | null;
   selectedVersionId: string | null;
   emptyText: string;
+  emptyAction?: React.ReactNode;
   versionForAgent: (agent: Agent) => AgentVersion | undefined;
   badge: (version: AgentVersion | undefined, agent: Agent) => string;
   onSelect: (agent: Agent, version: AgentVersion | undefined) => void;
@@ -34,13 +37,7 @@ export function AgentList({
   });
   const compact = density === "compact";
 
-  if (!agents.length) {
-    return (
-      <div className="border border-dashed border-slate-300 p-4 text-sm text-slate-500" style={{ borderRadius: 6 }}>
-        {emptyText}
-      </div>
-    );
-  }
+  if (!agents.length) return <EmptyState text={emptyText} action={emptyAction} />;
   return (
     <AgentListFrame
       itemLabel="에이전트"
@@ -75,8 +72,12 @@ export function ReviewList({
   items,
   selectedAgentId,
   selectedVersionId,
+  emptyText = "검토 중인 배포 예정 항목이 없습니다.",
+  emptyAction,
   onSelect,
 }: {
+  emptyText?: string;
+  emptyAction?: React.ReactNode;
   items: ReviewItem[];
   selectedAgentId: string | null;
   selectedVersionId: string | null;
@@ -89,13 +90,7 @@ export function ReviewList({
   });
   const compact = density === "compact";
 
-  if (!items.length) {
-    return (
-      <div className="border border-dashed border-slate-300 p-4 text-sm text-slate-500" style={{ borderRadius: 6 }}>
-        검토 중인 배포 예정 항목이 없습니다.
-      </div>
-    );
-  }
+  if (!items.length) return <EmptyState text={emptyText} action={emptyAction} />;
   return (
     <AgentListFrame
       itemLabel="검토 항목"
@@ -119,6 +114,19 @@ export function ReviewList({
           />
         ))}
     </AgentListFrame>
+  );
+}
+
+function EmptyState({ text, action }: { text: string; action?: React.ReactNode }) {
+  return (
+    <div
+      className="grid justify-items-start gap-3 border border-dashed border-slate-300 p-4 text-sm text-slate-500"
+      style={{ borderRadius: 6 }}
+      role="status"
+    >
+      <span>{text}</span>
+      {action}
+    </div>
   );
 }
 
@@ -204,7 +212,8 @@ function AgentButton({
 }) {
   return (
     <button
-      className={`w-full border bg-white text-left hover:bg-slate-50 ${
+      aria-pressed={selected}
+      className={`flex w-full min-w-0 items-center gap-3 border bg-white text-left hover:bg-slate-50 ${
         compact ? "p-2 text-xs" : "p-3 text-sm"
       } ${
         selected ? "border-slate-900 ring-1 ring-slate-900" : "border-slate-200"
@@ -213,21 +222,24 @@ function AgentButton({
       style={{ borderRadius: 6 }}
       onClick={onClick}
     >
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className="truncate font-medium">{agent.name}</div>
-          {!compact ? <div className="mt-1 truncate text-xs text-slate-500">{agent.short_description || "설명 없음"}</div> : null}
+      <AgentIcon name={agent.name} small={compact} />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="break-keep font-semibold [overflow-wrap:anywhere]">{agent.name}</div>
+            {!compact ? <div className="mt-1 break-words text-xs text-slate-600">{agent.short_description || "설명 없음"}</div> : null}
+          </div>
+          <span
+            className={`shrink-0 border border-slate-200 bg-slate-50 text-slate-600 ${
+              compact ? "px-1.5 py-0.5 text-[11px]" : "px-2 py-1 text-xs"
+            }`}
+            style={{ borderRadius: 999 }}
+          >
+            {badge}
+          </span>
         </div>
-        <span
-          className={`shrink-0 border border-slate-200 bg-slate-50 text-slate-600 ${
-            compact ? "px-1.5 py-0.5 text-[11px]" : "px-2 py-1 text-xs"
-          }`}
-          style={{ borderRadius: 999 }}
-        >
-          {badge}
-        </span>
+        <div className={`break-words text-xs text-slate-600 ${compact ? "mt-1" : "mt-2"}`}>{versionMeta(version)}</div>
       </div>
-      <div className={`truncate text-slate-500 ${compact ? "mt-1 text-[11px]" : "mt-2 text-xs"}`}>{versionMeta(version)}</div>
     </button>
   );
 }

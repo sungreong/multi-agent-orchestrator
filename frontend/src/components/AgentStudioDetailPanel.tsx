@@ -1,37 +1,37 @@
-﻿import { Archive, FileText, FlaskConical, Save, Send, Settings2, Wrench } from "lucide-react";
-import { Bot, History, MessageSquareText, RotateCcw } from "lucide-react";
+import { AgentVersionDiffViewer } from "./admin/AgentVersionDiffViewer";
+import type { Labels } from "./DocumentLabels";
+import { documentChanges } from "./DocumentReleaseReview";
+import { DocumentSearchMode, type ModeProps, modes, savedMode } from "./DocumentSearchMode";
+﻿import { Archive, FileText, FlaskConical, Send, Settings2, Wrench } from "lucide-react";
+import { History, RotateCcw } from "lucide-react";
 import { useState, type ReactNode } from "react";
-import { AgentExampleQuestionsPanel } from "./AgentExampleQuestionsPanel";
-import { AgentIdentityFields } from "./AgentIdentityFields";
+import { AgentStudioSettingsPanel } from "./AgentStudioSettingsPanel";
 import { AgentIdentityStrip } from "./AgentIdentityStrip";
 import { AgentDocumentsPanel } from "./AgentDocumentsPanel";
 import { AgentReleaseHistory } from "./AgentReleaseHistory";
 import { AgentSetupSummary, type AgentSetupItem } from "./AgentSetupSummary";
+import { AgentRegressionSuite } from "./AgentRegressionSuite";
 import { AgentStudioTestPanel } from "./AgentStudioTestPanel";
 import { AgentToolsPanel } from "./AgentToolsPanel";
 import { AgentVersionConfigPreview } from "./AgentVersionConfigPreview";
-import { HelpLabel } from "./ContextHelp";
-import { ModelPresetFields } from "./ModelPresetFields";
 import type { AgentTestResult } from "./AgentTestResultPanel";
 import type { AgentRegistrationMode } from "./AgentRegistrationMode";
 import type { AgentTestRunLog } from "../hooks/useAgentStudioTestLogs";
 import type { Agent, AgentVersion, PromptAsset, ToolSummary } from "../types/domain";
 import { buildAgentVersionDiff } from "./admin/agentVersionDiff";
 import {
-  formatAgentStatus,
   formatVersionStatus,
   publishButtonTitle,
-  versionMeta,
 } from "../pages/agentBuilderUtils";
+
+export { AgentStudioSettingsPanel };
 
 export type AssetUsageMode = "prompt_context" | "rag";
 export type StudioDetailTab = "settings" | "documents" | "tools" | "test" | "history";
-type SettingsSection = "identity" | "prompt" | "questions" | "model";
-
 const studioDetailTabs = [
   { id: "settings", label: "설정", icon: Settings2 },
   { id: "documents", label: "문서", icon: FileText },
-  { id: "tools", label: "Tools", icon: Wrench },
+  { id: "tools", label: "도구", icon: Wrench },
   { id: "test", label: "테스트", icon: FlaskConical },
   { id: "history", label: "이력", icon: History },
 ] as const;
@@ -61,6 +61,8 @@ type Props = {
   exampleQuestions: string[];
   modelProvider: string;
   modelName: string;
+  searchMode: ModeProps["searchMode"];
+  onSearchMode: ModeProps["onSearchMode"];
   temperature: number;
   maxOutputTokens: number;
   hasManagedModelProfile: boolean;
@@ -98,11 +100,11 @@ type Props = {
   onSaveDraft: () => Promise<void>;
   onRestoreDraftVersion: (version: AgentVersion) => Promise<void>;
   onAssetUsageModeChange: (mode: AssetUsageMode) => void;
-  onFileUpload: (file: File) => Promise<void>;
+  onFileUpload: (file: File, labels: Labels) => Promise<void>;
   onRebuildRag: () => Promise<void>;
   onTextAssetTitleChange: (value: string) => void;
   onTextAssetContentChange: (value: string) => void;
-  onAddTextAsset: () => Promise<void>;
+  onAddTextAsset: (labels: Labels) => Promise<void>;
   onRemoveAsset: (assetId: string) => Promise<void>;
   onChangeAssetMode: (assetId: string, mode: AssetUsageMode) => Promise<void>;
   onPromoteAsset: (assetId: string) => Promise<void>;
@@ -138,6 +140,7 @@ export function AgentStudioDetailPanel({
   exampleQuestions,
   modelProvider,
   modelName,
+  searchMode, onSearchMode,
   temperature,
   maxOutputTokens,
   hasManagedModelProfile,
@@ -225,22 +228,14 @@ export function AgentStudioDetailPanel({
   const versionHistory = [...selected.versions]
     .sort((left, right) => right.version_number - left.version_number);
 
-  const detailHeader = (showIdentity: boolean) => (
+  const detailHeader = (
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div className="min-w-0">
-        <h4 className="truncate font-semibold">{selected.name}</h4>
-        <div className="mt-1 text-xs text-slate-500">
-          {formatAgentStatus(selected.status)} · {formatVersionStatus(selectedVersion?.lifecycle_status ?? "")} · {versionMeta(selectedVersion)}
-        </div>
-        {showIdentity ? (
-          <div className="mt-2">
-            <AgentIdentityStrip
-              agentId={selected.id}
-              versionId={selectedVersion?.id}
-              publishedVersionId={selected.current_published_version_id}
-            />
-          </div>
-        ) : null}
+        <AgentIdentityStrip
+          agentId={selected.id}
+          versionId={selectedVersion?.id}
+          publishedVersionId={selected.current_published_version_id}
+        />
       </div>
       {selectedHasPendingReview ? (
         <span className="border border-amber-200 bg-amber-50 px-2 py-1 text-xs text-amber-800" style={{ borderRadius: 999 }}>
@@ -264,16 +259,24 @@ export function AgentStudioDetailPanel({
     </label>
   ) : null;
 
+  const simpleTest = selectedIsDraftView && effectiveStudioMode === "user" && activeDetailTab === "test";
+  const storedMode = savedMode(selectedVersion?.runtime_config_json?.search_mode);
+  const testToolIds = (selectedCanManageAssets
+    ? [...new Set([...selectedToolIds, ...requiredToolIds])]
+    : selectedVersion?.tools.map(tool => tool.id) ?? []).filter(id =>
+      storedMode !== "quick" || (tools.find(tool => tool.id === id) ??
+        selectedVersion?.tools.find(tool => tool.id === id))?.tool_type !== "grep");
   const detailTabs = (
-    <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2">
-      <div className="flex min-w-0 gap-2 overflow-x-auto">
+    <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 pb-2">
+      <div className="contents">
         {studioDetailTabs.map((item) => {
           const Icon = item.icon;
           const isActive = activeDetailTab === item.id;
           return (
             <button
               key={item.id}
-              className={`button h-9 shrink-0 ${isActive ? "button-primary" : ""}`}
+              className={`button h-9 shrink-0 px-2 text-xs sm:px-3 sm:text-sm ${isActive ? "button-primary" : ""}`}
+              aria-pressed={isActive}
               onClick={() => onDetailTabChange(item.id)}
             >
               <Icon size={15} /> {item.label}
@@ -282,7 +285,7 @@ export function AgentStudioDetailPanel({
         })}
       </div>
       <button
-        className={`button h-9 shrink-0 ${selectedCanRequestPublish ? "button-primary" : ""}`}
+        className={`button h-9 shrink-0 px-2 text-xs sm:px-3 sm:text-sm ${selectedCanRequestPublish && !simpleTest ? "button-primary" : ""}`}
         disabled={!selectedCanRequestPublish && !selectedCanCancelPublish}
         title={publishButtonTitle(selected, selectedIsDraftView, selectedHasPendingReview, selectedExampleQuestionCount > 0)}
         onClick={selectedCanCancelPublish ? onCancelPublish : onRequestPublish}
@@ -290,6 +293,41 @@ export function AgentStudioDetailPanel({
         {selectedCanCancelPublish ? <Archive size={15} /> : <Send size={15} />} {publishActionLabel}
       </button>
     </div>
+  );
+
+  const testPanel = (compact: boolean) => (
+    <>
+    {testResult?.tested_documents && documentChanges(selectedAssetList, testResult.tested_documents).length > 0 && (
+      <p className="mb-2 rounded-lg bg-amber-50 p-2 text-sm text-amber-900" role="status">
+        현재 문서와 다른 버전으로 실행한 결과입니다. 다시 테스트해 주세요.
+      </p>
+    )}
+    {selectedAssetList.some(asset => asset.usage_mode === "rag") && (
+      <p className="mb-2 text-xs text-slate-700">저장된 검색 방식 · {modes[storedMode].label}
+        {storedMode !== searchMode && " · 변경한 방식을 적용하려면 초안을 저장하세요."}</p>
+    )}
+    <AgentStudioTestPanel
+      compact={compact}
+      input={testInput}
+      result={testResult}
+      error={testError}
+      testing={testingAgent}
+      canTest={selectedCanTest}
+      provider={modelProvider}
+      modelName={modelName}
+      promptAssetCount={selectedAssetList.length}
+      toolCount={testToolIds.length}
+      simple={simpleTest}
+      toolNames={testToolIds.map(id => tools.find(tool => tool.id === id)?.name ??
+        selectedVersion?.tools.find(tool => tool.id === id)?.name ?? "연결 도구")}
+      history={selectedTestLogs}
+      activeLogId={activeTestLogId}
+      onInputChange={onTestInputChange}
+      onRun={onRunTest}
+      onSelectHistory={onSelectTestHistory}
+      onClearHistory={onClearTestHistory}
+    />
+    </>
   );
 
   const detailContent = (
@@ -307,7 +345,9 @@ export function AgentStudioDetailPanel({
               onOpenDraftVersion={onOpenDraftVersion}
             />
           ) : null}
+          <DocumentSearchMode searchMode={searchMode} onSearchMode={onSearchMode} disabled={!selectedCanManageAssets} />
           <AgentStudioSettingsPanel
+            compact={selectedIsDraftView && selectedCanTest}
             canManage={selectedCanManageAssets}
             canSubmit={canSaveDraft}
             hasManagedModelProfile={hasManagedModelProfile}
@@ -336,6 +376,8 @@ export function AgentStudioDetailPanel({
 
       {activeDetailTab === "documents" ? (
         <AgentDocumentsPanel
+          key={selectedVersion?.id}
+          publishedAssets={selected.versions.find(v => v.id === selected.current_published_version_id)?.prompt_assets}
           agentId={selected.id}
           versionId={selectedVersion?.id}
           assets={selectedAssetList}
@@ -371,23 +413,12 @@ export function AgentStudioDetailPanel({
       ) : null}
 
       {activeDetailTab === "test" ? (
-        <AgentStudioTestPanel
-          input={testInput}
-          result={testResult}
-          error={testError}
-          testing={testingAgent}
-          canTest={selectedCanTest}
-          provider={modelProvider}
-          modelName={modelName}
-          promptAssetCount={selectedAssetList.length}
-          toolCount={selectedVersion?.tools.length ?? 0}
-          history={selectedTestLogs}
-          activeLogId={activeTestLogId}
-          onInputChange={onTestInputChange}
-          onRun={onRunTest}
-          onSelectHistory={onSelectTestHistory}
-          onClearHistory={onClearTestHistory}
-        />
+        <div className="grid gap-4">
+          {testPanel(false)}
+          {selected.current_published_version_id && (
+            <AgentRegressionSuite key={`regression-${selected.id}`} agent={selected} canTest={selectedCanTest} />
+          )}
+        </div>
       ) : null}
 
       {activeDetailTab === "history" ? (
@@ -403,6 +434,23 @@ export function AgentStudioDetailPanel({
       ) : null}
     </>
   );
+
+  if (simpleTest) {
+    return (
+      <section className="mx-auto grid min-w-0 max-w-4xl gap-4">
+        {detailTabs}
+        {detailContent}
+        <details className="min-w-0 rounded-lg border border-slate-200 p-3">
+          <summary className="cursor-pointer text-sm font-medium">초안 정보 및 배포 메모</summary>
+          <div className="mt-3 grid min-w-0 grid-cols-1 gap-3">
+            {setupSummary}
+            {publishNoteField}
+            {detailHeader}
+          </div>
+        </details>
+      </section>
+    );
+  }
 
   if (selectedIsDraftView) {
     return (
@@ -420,9 +468,16 @@ export function AgentStudioDetailPanel({
         }
       >
         <div className="border border-slate-200 bg-white p-4" style={{ borderRadius: 8 }}>
-          <div className="mb-3">{detailHeader(false)}</div>
           <div className="mb-4">{detailTabs}</div>
-          {detailContent}
+          {activeDetailTab === "settings" && selectedCanTest ? (
+            <div className="grid min-w-0 gap-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
+              <div className="min-w-0">{detailContent}</div>
+              <aside className="hidden min-w-0 xl:block" aria-label="설정 옆 테스트">
+                <p className="mb-2 text-xs leading-5 text-slate-600">저장한 버전으로 테스트합니다. 설정을 수정했다면 먼저 초안을 저장하세요.</p>
+                {testPanel(true)}
+              </aside>
+            </div>
+          ) : detailContent}
           {publishNoteField ? <div className="mt-4">{publishNoteField}</div> : null}
           <div className="mt-4 grid gap-3">
             {setupSummary}
@@ -459,7 +514,13 @@ export function AgentStudioDetailPanel({
       }
     >
       <div className="border border-slate-200 bg-white p-4" style={{ borderRadius: 8 }}>
-        <div className="mb-4">{detailHeader(true)}</div>
+        <div className="mb-4">{detailHeader}</div>
+        {selectedVersion && releaseHistoryStatuses.has(selectedVersion.lifecycle_status) && (
+          <details className="mb-4" key={selectedVersion.id} open={selectedVersion.lifecycle_status === "pending_review"}>
+            <summary className="cursor-pointer py-2 font-semibold">배포 변경 내역 · v{selectedVersion.version_number}</summary>
+            <AgentVersionDiffViewer agent={selected} reviewVersion={selectedVersion}/>
+          </details>
+        )}
         {hasReleaseHistory ? <div className="mb-4">{releaseHistory}</div> : null}
         <div className="mb-4">{setupSummary}</div>
         {publishNoteField ? <div className="mb-4">{publishNoteField}</div> : null}
@@ -554,7 +615,7 @@ function AgentHistoryRail({
           </div>
 
           <div className="mt-3 grid max-h-[calc(100dvh-15rem)] gap-2 overflow-auto pr-1">
-            {visibleVersions.length ? visibleVersions.map((version) => {
+            {visibleVersions.length ? visibleVersions.map((version, index) => {
               const previousVersion = versions.find((item) => item.version_number < version.version_number);
               const diff = buildAgentVersionDiff(agent, version, previousVersion);
               const isSelected = version.id === selectedRailVersion?.id;
@@ -572,7 +633,7 @@ function AgentHistoryRail({
                     onClick={() => setSelectedRailVersionId(version.id)}
                   >
                     <span className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-slate-900">{historyEntryTitle(version, versions)}</span>
+                      <span className="font-semibold text-slate-900">{activeHistoryKind === "save" ? "저장" : "배포"} #{activeVersions.length - index} · v{version.version_number}</span>
                       {versionBadges(version, currentVersionId, currentPublishedVersionId).slice(0, 2).map((badge) => (
                         <span key={badge} className="border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] text-slate-600" style={{ borderRadius: 999 }}>
                           {badge}
@@ -781,167 +842,16 @@ function AgentVersionHistory({
   );
 }
 
-export function AgentStudioSettingsPanel({
-  canManage,
-  canSubmit,
-  hasManagedModelProfile,
-  mode,
-  saveTitle,
-  name,
-  description,
-  prompt,
-  questions,
-  modelProvider,
-  modelName,
-  temperature,
-  maxOutputTokens,
-  onNameChange,
-  onDescriptionChange,
-  onPromptChange,
-  onQuestionsChange,
-  onModelProviderChange,
-  onModelNameChange,
-  onTemperatureChange,
-  onMaxTokensChange,
-  onSave,
-}: {
-  canManage: boolean;
-  canSubmit: boolean;
-  hasManagedModelProfile: boolean;
-  mode: AgentRegistrationMode;
-  saveTitle: string;
-  name: string;
-  description: string;
-  prompt: string;
-  questions: string[];
-  modelProvider: string;
-  modelName: string;
-  temperature: number;
-  maxOutputTokens: number;
-  onNameChange: (value: string) => void;
-  onDescriptionChange: (value: string) => void;
-  onPromptChange: (value: string) => void;
-  onQuestionsChange: (questions: string[]) => void;
-  onModelProviderChange: (value: string) => void;
-  onModelNameChange: (value: string) => void;
-  onTemperatureChange: (value: number) => void;
-  onMaxTokensChange: (value: number) => void;
-  onSave: () => Promise<void>;
-}) {
-  const [activeSection, setActiveSection] = useState<SettingsSection>("identity");
-  const promptLabel = mode === "developer" ? "시스템 프롬프트" : "에이전트 지시문";
-  const questionCount = questions.filter((question) => question.trim()).length;
-  const sections = [
-    { id: "identity" as const, label: "기본", description: "이름과 설명", icon: Settings2 },
-    { id: "prompt" as const, label: "지시문", description: promptLabel, icon: FileText },
-    { id: "questions" as const, label: "대표 질문", description: `${questionCount}/3개`, icon: MessageSquareText },
-    { id: "model" as const, label: "모델", description: modelName || "모델 미선택", icon: Bot },
-  ];
-  const activeSectionMeta = sections.find((section) => section.id === activeSection) ?? sections[0];
-
-  return (
-    <div className="grid gap-3">
-      {!canManage ? (
-        <div className="border border-dashed border-slate-300 bg-slate-50 p-3 text-sm text-slate-500" style={{ borderRadius: 6 }}>
-          선택한 버전은 보기 전용입니다. 초안 항목에서만 기본 정보를 수정할 수 있습니다.
-        </div>
-      ) : null}
-      <div className="grid gap-4 lg:grid-cols-[13rem_minmax(0,1fr)]">
-        <nav className="flex min-w-0 gap-2 overflow-x-auto lg:flex-col lg:overflow-visible" aria-label="설정 세부 섹션">
-          {sections.map((section) => {
-            const Icon = section.icon;
-            const isActive = activeSection === section.id;
-            return (
-              <button
-                key={section.id}
-                className={`flex min-w-36 shrink-0 items-center gap-2 border px-3 py-2 text-left text-sm lg:min-w-0 ${
-                  isActive ? "border-slate-900 bg-slate-900 text-white" : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-                }`}
-                style={{ borderRadius: 8 }}
-                type="button"
-                aria-pressed={isActive}
-                onClick={() => setActiveSection(section.id)}
-              >
-                <Icon size={15} className="shrink-0" />
-                <span className="min-w-0">
-                  <span className="block truncate font-semibold">{section.label}</span>
-                  <span className={`block truncate text-xs ${isActive ? "text-slate-200" : "text-slate-500"}`}>{section.description}</span>
-                </span>
-              </button>
-            );
-          })}
-        </nav>
-        <div className="min-w-0">
-          <div className="mb-3 border-b border-slate-200 pb-2">
-            <h5 className="font-semibold text-slate-950">{activeSectionMeta.label}</h5>
-            <p className="mt-1 text-xs text-slate-500">{activeSectionMeta.description}</p>
-          </div>
-          {activeSection === "identity" ? (
-            <AgentIdentityFields
-              name={name}
-              description={description}
-              disabled={!canManage}
-              onNameChange={onNameChange}
-              onDescriptionChange={onDescriptionChange}
-            />
-          ) : null}
-          {activeSection === "prompt" ? (
-            <label>
-              <HelpLabel label={promptLabel} guideKey="studio.agent.prompt" />
-              <textarea
-                className="input mt-1 min-h-72"
-                disabled={!canManage}
-                placeholder="역할, 참고해야 할 자료, 답변 방식, 모를 때의 행동을 적어주세요."
-                value={prompt}
-                onChange={(event) => onPromptChange(event.target.value)}
-              />
-            </label>
-          ) : null}
-          {activeSection === "questions" ? (
-            <AgentExampleQuestionsPanel questions={questions} disabled={!canManage} compact onChange={onQuestionsChange} />
-          ) : null}
-          {activeSection === "model" ? (
-            <ModelPresetFields
-              provider={modelProvider}
-              modelName={modelName}
-              temperature={temperature}
-              maxTokens={maxOutputTokens}
-              disabled={!canManage || !hasManagedModelProfile}
-              registeredOnly
-              onProviderChange={onModelProviderChange}
-              onModelNameChange={onModelNameChange}
-              onTemperatureChange={onTemperatureChange}
-              onMaxTokensChange={onMaxTokensChange}
-            />
-          ) : null}
-        </div>
-      </div>
-      <div className="flex justify-end border-t border-slate-200 pt-3">
-        <button
-          className="button button-primary"
-          disabled={!canManage || !canSubmit}
-          title={saveTitle}
-          onClick={onSave}
-        >
-          <Save size={16} /> 초안 저장
-        </button>
-      </div>
-    </div>
-  );
-}
+const savedAtFormat = new Intl.DateTimeFormat("ko-KR", {
+  month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+});
 
 function formatDraftSavedAt(version: AgentVersion) {
   const savedAt = version.runtime_config_json?.draft_saved_at;
   const raw = typeof savedAt === "string" && savedAt ? savedAt : version.updated_at ?? version.created_at;
   if (!raw) return "시간 정보 없음";
   const date = new Date(raw);
-  if (Number.isNaN(date.getTime())) return raw;
-  return new Intl.DateTimeFormat("ko-KR", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(date);
+  return Number.isNaN(date.getTime()) ? raw : savedAtFormat.format(date);
 }
 
 function versionBadges(
@@ -953,24 +863,6 @@ function versionBadges(
   if (version.id === currentVersionId || version.lifecycle_status === "draft") badges.unshift("현재 초안");
   if (currentPublishedVersionId && version.id === currentPublishedVersionId) badges.unshift("현재 배포");
   return Array.from(new Set(badges));
-}
-
-function historyEntryTitle(version: AgentVersion, versions: AgentVersion[]) {
-  if (version.lifecycle_status === "draft" || version.lifecycle_status === "draft_snapshot") {
-    const saveVersions = [...versions]
-      .filter((item) => item.lifecycle_status === "draft" || item.lifecycle_status === "draft_snapshot")
-      .sort((left, right) => left.version_number - right.version_number);
-    const saveIndex = saveVersions.findIndex((item) => item.id === version.id);
-    return `저장 #${saveIndex + 1} · v${version.version_number}`;
-  }
-  if (releaseHistoryStatuses.has(version.lifecycle_status)) {
-    const releaseVersions = [...versions]
-      .filter((item) => releaseHistoryStatuses.has(item.lifecycle_status))
-      .sort((left, right) => left.version_number - right.version_number);
-    const releaseIndex = releaseVersions.findIndex((item) => item.id === version.id);
-    return `배포 #${releaseIndex + 1} · v${version.version_number}`;
-  }
-  return `v${version.version_number}`;
 }
 
 function draftDiffSummary(
